@@ -134,6 +134,7 @@ test/
 | `src/utils/reference-checker.ts` | Cross-reference validation and table index checking |
 | `src/utils/policy/` | Policy helpers for `policy *`, `skills pull` and the gated commands: `request` (policy route requests, every list page), `feedback` (`policy_check` exit code and summary), `status`, `runs`, `findings`, `coverage` (one object's coverage), `catalogue`, `errors`, `permission`, `types`, `gate` (gate previews and refusals), `push-gate` (push gate refusal), `template` (template → policy document) and `release` (stored release checks, and the `release list` tag). Which pushes carry policy files is in the README. |
 | `src/utils/sync-state.ts` | `.xano/sync_state.json` load/validate, hashing, candidate detection, atomic save |
+| `src/utils/object-versions.ts` | Push conflict check (DEV-9027): `base` from the recorded versions, the `push_conflict` message |
 | `src/utils/sandbox-marker.ts` | Per-user `sandbox_sync.json` token next to credentials; invalidates on reset, delete, and sandbox push |
 | `src/utils/export-compare.ts` | Multidoc export parse/match/compare shared by `--fast` fallback and `--writeback` |
 | `src/utils/object-fetch.ts` | Per-object Metadata API fetch, GUID restoration, and writeback ID lookup |
@@ -309,12 +310,23 @@ From `package.json`:
 - **Custom help class** at `src/help.ts` displays env var info
 - **Plugin system** enabled for extensibility
 
+## Push conflict check (DEV-9027)
+
+A directory with `.xano/sync_state.json` records each object's server version (`version` on its file entry): every workspace `pull` (it writes the record by default since DEV-9027; `--no-sync-state` opts out) reads `GET /workspace/{id}/multidoc/versions` BEFORE the export, and each push records the `versions` its answer carries for the files it sent (a sent file with none loses its version; unsent files keep theirs). A workspace push from such a directory:
+
+- sends `base=<guid>:<version>,...` so the server refuses (400, payload `code: push_conflict`) when one of those objects changed on the server since; the CLI prints each conflict with its file and the `-e` to leave it out. The preview gets every compared document's base; the push the base of every file it sends that has a recorded version (`selectBase` in `object-versions.ts`), dropping the objects whose server version has not moved (read from `multidoc/versions` right before the push) first when they do not fit. A preview never clears a file from the base: its analysis is more lenient than the import's (table views), and three red-team passes found lost updates in every variant that let it. So a file that already matches the server (a teammate's change via git) is refused until it is pulled or left out with `-e`;
+- in partial mode sends only the files edited since the last pull or push (the `--fast` candidate set), so a file edited only on the server (a UI user's change) is not pushed back over it;
+- with `--overwrite`, does neither: no base, every changed file, as before.
+
+`base` rides in the query string, capped at `BASE_MAX_CHARS` beside `protect_guids` (about 77 pairs); a push whose moved objects alone do not fit is refused before sending (`-i`, pull first, or `--overwrite`), never sent unchecked. The record directory gets a `.xano/.gitignore` (`*`): a committed record would make other checkouts and CI push against this copy's versions. A record that cannot be matched to the workspace (an unreadable workspace or branch) warns that the push is not checked. Sandbox and ephemeral pushes are not checked (their endpoints have no versions).
+
 ## Testing
 
 - **Framework:** Mocha 10 + Chai 4 + @oclif/test 4
 - **Timeout:** 60 seconds per test
 - **Config:** `.mocharc.json` with ts-node ESM loader
 - **Run:** `npm test` (runs tests then lint)
+- **Command tests run the compiled `dist/`**, not `src/`: `runCommand` loads commands from `package.json`'s `oclif.commands` (`./dist/commands`). Run `npm run build` before `mocha` after editing `src/`, or a command test passes against the old code (found mutation-testing DEV-9027, where every mutation survived until the rebuild). Tests that import `src/utils/*` directly are not affected.
 
 ```typescript
 import {runCommand} from '@oclif/test'

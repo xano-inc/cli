@@ -13,17 +13,24 @@ import {
   resolveDocumentPath,
 } from '../../../utils/document-parser.js'
 import {fetchKnowledge, writeKnowledge} from '../../../utils/knowledge-sync.js'
+import {guidOfContent, type ObjectVersionsResponse, versionsByGuid} from '../../../utils/object-versions.js'
 import {type PolicyListing, policyListing} from '../../../utils/policy/request.js'
-import {recordEntriesForPaths, resolveTarget, saveSyncState, syncStateExists} from '../../../utils/sync-state.js'
+import {recordEntriesForPaths, resolveTarget, saveSyncState, syncStateExists, toRelPath, withVersions} from '../../../utils/sync-state.js'
 
 /**
- * Whether pull should write `.xano/sync_state.json`: only when asked to, or to keep an existing
- * record current. A `--draft` pull never writes it, because `--fast` compares against published
- * versions and recording draft bodies as synced would stop those drafts from being pushed.
+ * Whether pull should write `.xano/sync_state.json`. A workspace pull writes it by default (DEV-9027:
+ * the record carries the versions a push is checked for conflicts against); `--no-sync-state` skips
+ * it, unless a record already exists, which is kept current. A `--draft` pull never writes it,
+ * because `--fast` compares against published versions and recording draft bodies as synced would
+ * stop those drafts from being pushed; it says so only when `--sync-state` was asked for, and an
+ * existing record is left as it is.
+ *
+ * `flag` is the flag as given: undefined when it was not passed.
  */
-export function syncStateAction(flag: boolean, dir: string, draft: boolean): 'draft' | 'skip' | 'write' {
-  if (!flag && !syncStateExists(dir)) return 'skip'
-  return draft ? 'draft' : 'write'
+export function syncStateAction(flag: boolean | undefined, dir: string, draft: boolean): 'draft' | 'skip' | 'write' {
+  if (flag === false && !syncStateExists(dir)) return 'skip'
+  if (draft) return flag === true ? 'draft' : 'skip'
+  return 'write'
 }
 
 export default class Pull extends BaseCommand {
@@ -43,8 +50,8 @@ Pulled 58 documents
 `,
     `$ xano workspace pull --draft`,
     `$ xano workspace pull -b dev`,
-    `$ xano workspace pull --sync-state
-Write .xano/sync_state.json after pulling; later pulls keep it current while it exists
+    `$ xano workspace pull --no-sync-state
+Pull without writing .xano/sync_state.json (pushes from this directory are then not checked for conflicts)
 `,
   ]
   static override flags = {
@@ -76,9 +83,9 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
       required: false,
     }),
     'sync-state': Flags.boolean({
-      default: false,
+      allowNo: true,
       description:
-        'Write .xano/sync_state.json after a successful pull. Needed only the first time; later pulls keep the record current while it exists.',
+        'Write .xano/sync_state.json after a successful pull (the default). It records what was pulled, so the next push sends only the files edited since and is refused for an object changed on the server since. --no-sync-state skips it for a directory that has no record yet.',
       required: false,
     }),
     workspace: Flags.string({
@@ -120,6 +127,15 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
 
     // Construct the API URL
     const apiUrl = `${profile.instance_origin}/api:meta/workspace/${workspaceId}/multidoc?${queryParams.toString()}`
+
+    // DEV-9027: the server's version of each object, recorded so the next push can be refused when
+    // an object changed on the server since. Read BEFORE the export: an object that changes in
+    // between then reads as a conflict, never as a lost update.
+    const outputDirForRecord = path.resolve(flags.directory)
+    const versions =
+      syncStateAction(flags['sync-state'], outputDirForRecord, flags.draft) === 'write'
+        ? await this.fetchVersions(profile, workspaceId, branch, flags.verbose)
+        : null
 
     // Fetch multidoc from the API
     let responseText: string
@@ -294,11 +310,51 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
         return
       }
 
-      const entries = recordEntriesForPaths(outputDir, writtenPaths)
+      const guids = new Map<string, string>()
+      for (const filePath of writtenPaths) {
+        const guid = guidOfContent(fs.readFileSync(filePath, 'utf8'))
+        if (guid) guids.set(toRelPath(outputDir, filePath), guid)
+      }
+
+      const entries = withVersions(recordEntriesForPaths(outputDir, writtenPaths), (relPath) => {
+        const guid = guids.get(relPath)
+        return guid === undefined ? undefined : versions?.get(guid)
+      })
 
       saveSyncState(outputDir, target, entries, {replace: true})
     } catch (error) {
       this.warn(`Skipped writing .xano/sync_state.json: ${(error as Error).message}`)
+    }
+  }
+
+  /**
+   * guid => version of every object the pull can read, or null when the instance predates
+   * `multidoc/versions` or the read failed: the record is then written without versions, and the
+   * next push is not checked for conflicts.
+   */
+  private async fetchVersions(
+    profile: {access_token: string; instance_origin: string},
+    workspaceId: string,
+    branch: string,
+    verbose: boolean,
+  ): Promise<Map<string, string> | null> {
+    const url = `${profile.instance_origin}/api:meta/workspace/${workspaceId}/multidoc/versions?${new URLSearchParams({branch}).toString()}`
+    try {
+      const response = await this.verboseFetch(
+        url,
+        {headers: {accept: 'application/json', Authorization: `Bearer ${profile.access_token}`}, method: 'GET'},
+        verbose,
+        profile.access_token,
+      )
+      if (!response.ok) {
+        if (response.status !== 404) this.warn(`Could not read object versions (HTTP ${response.status}); the next push will not be checked for conflicts`)
+        return null
+      }
+
+      return versionsByGuid((await response.json()) as ObjectVersionsResponse)
+    } catch (error) {
+      this.warn(`Could not read object versions (${(error as Error).message}); the next push will not be checked for conflicts`)
+      return null
     }
   }
 

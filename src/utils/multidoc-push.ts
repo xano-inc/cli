@@ -26,6 +26,7 @@ import {
   fetchFormattedObjects,
   type ObjectGet,
 } from './object-fetch.js'
+import {BASE_MAX_CHARS, buildBase, guidOfContent, type ObjectVersionsResponse, pushConflictMessage, selectBase, versionsByGuid} from './object-versions.js'
 import {PushPolicyGateError} from './policy/push-gate.js'
 import {type BadIndex, type BadReference, checkReferences, checkTableIndexes} from './reference-checker.js'
 import {
@@ -34,21 +35,7 @@ import {
   sandboxMarkerExists,
   writeMarkerToken,
 } from './sandbox-marker.js'
-import {
-  hashBytes,
-  hashFile,
-  instanceHost,
-  loadSyncState,
-  recordEntriesForContents,
-  resolveTarget,
-  sandboxTargetIdentity,
-  saveSyncState,
-  type SyncFileEntry,
-  syncStateExists,
-  type SyncTargetIdentity,
-  type SyncTargetState,
-  toRelPath,
-} from './sync-state.js'
+import {hashBytes, hashFile, instanceHost, loadSyncState, recordEntriesForContents, resolveTarget, sandboxTargetIdentity, saveSyncState, type SyncFileEntry, syncStateExists, type SyncTargetIdentity, type SyncTargetState, toRelPath, withVersions} from './sync-state.js'
 import {auditPlanRequiredMessage} from './table-audit.js'
 
 // ── Interfaces ──────────────────────────────────────────────────────────────
@@ -62,6 +49,11 @@ export interface PushFlags {
   force: boolean
   guids: boolean
   include?: string[]
+  /**
+   * Push without the conflict check (DEV-9027): send no `base` versions, and with a sync record push
+   * every changed file as before, including ones edited only on the server since the last pull.
+   */
+  overwrite?: boolean
   records: boolean
   refresh?: boolean
   sync: boolean
@@ -138,7 +130,7 @@ export interface WritebackHttpResponse {
   text: () => Promise<string>
 }
 
-interface GuidMapEntry {
+export interface GuidMapEntry {
   api_group?: string
   canonical?: string
   guid: string
@@ -468,6 +460,46 @@ export function pathMatchesFilters(
   }
 
   return true
+}
+
+/** guid => the server's version now, or null when the instance cannot say (an older one, a failed read). */
+async function fetchCurrentVersions(
+  ctx: PushContext,
+  accessToken: string,
+  verbose: boolean,
+  verboseFetch: PushContext['verboseFetch'],
+): Promise<Map<string, string> | null> {
+  if (ctx.syncTarget?.kind !== 'workspace') return null
+  const origin = ctx.syncTarget.instanceOrigin.replace(/\/$/, '')
+  const url = `${origin}/api:meta/workspace/${ctx.syncTarget.workspace}/multidoc/versions?${new URLSearchParams({branch: ctx.branch}).toString()}`
+  try {
+    const response = await verboseFetch(url, {headers: {accept: 'application/json', Authorization: `Bearer ${accessToken}`}, method: 'GET'}, verbose, accessToken)
+    return response.ok ? versionsByGuid((await response.json()) as ObjectVersionsResponse) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Record the version a push answered for each file it sent (DEV-9027). Every sent file is set, to
+ * undefined when the push named no version for it, so it never keeps a version older than its push.
+ * A guid_map entry finds its file as the GUID writeback does, by document key.
+ */
+export function recordSentVersions(
+  sentVersions: Map<string, string | undefined>,
+  push: {documentFileMap: Map<string, string>; guidMap: GuidMapEntry[]; inputDir: string; sent: Array<{filePath: string}>; versions: unknown},
+): void {
+  const {documentFileMap, guidMap, inputDir, sent, versions} = push
+  for (const entry of sent) sentVersions.set(toRelPath(inputDir, entry.filePath), undefined)
+  if (!versions || typeof versions !== 'object') return
+  const byGuid = versions as Record<string, unknown>
+  for (const entry of guidMap) {
+    const version = entry.guid ? byGuid[entry.guid] : undefined
+    if (typeof version !== 'string') continue
+    const filePath = documentFileMap.get(buildDocumentKey(entry.type, entry.name, entry.verb, entry.api_group))
+    const relPath = filePath === undefined ? undefined : toRelPath(inputDir, filePath)
+    if (relPath !== undefined && sentVersions.has(relPath)) sentVersions.set(relPath, version)
+  }
 }
 
 function commitSyncRecordWithSandbox(
@@ -1294,7 +1326,15 @@ export async function executePush(
   const pendingRecordEntries: Record<string, SyncFileEntry> = {}
   // Filled after writeback; the second persist() picks up the ids through recordEntriesFor.
   const writebackIds: Record<string, SyncFileEntry> = {}
-  const recordEntriesFor = (filePaths: string[]): Record<string, SyncFileEntry> => {
+  // DEV-9027: the server version each file now matches. A file the push sent takes the version the
+  // push answered (none when it answered none: an older instance, or a read that failed); every other
+  // file keeps the version it was recorded with, so a server-side change still reads as a conflict.
+  const sentVersions = new Map<string, string | undefined>()
+  const versionFor = (relPath: string): string | undefined =>
+    sentVersions.has(relPath) ? sentVersions.get(relPath) : loadedState?.files[relPath]?.version
+  const recordEntriesFor = (filePaths: string[]): Record<string, SyncFileEntry> =>
+    withVersions(recordEntriesWithoutVersions(filePaths), versionFor)
+  const recordEntriesWithoutVersions = (filePaths: string[]): Record<string, SyncFileEntry> => {
     const snapshots = filePaths.flatMap((filePath) => {
       const content = pushedBytes.get(filePath)
       return content === undefined ? [] : [{content, filePath}]
@@ -1318,11 +1358,16 @@ export async function executePush(
   // --fast: the record does not say whether its rows were imported.
   const alwaysSend = (content: string): boolean => flags.records && isTableWithRecords(content)
   const persistRecord = !flags['dry-run'] && Boolean(ctx.syncTarget) && (Boolean(flags.fast) || syncStateExists(inputDir))
+  const recordExists = Boolean(ctx.syncTarget) && syncStateExists(inputDir)
   const resolved =
-    flags.fast || flags.writeback || persistRecord
+    flags.fast || flags.writeback || persistRecord || recordExists
       ? await resolveSyncTarget(ctx, flags)
       : {isLiveBranch: !ctx.branch, liveBranch: ctx.branch, target: null}
   const resolvedTarget = resolved.target
+  if (recordExists && !resolvedTarget && ctx.syncTarget?.kind === 'workspace' && !flags.overwrite && !flags.fast) {
+    command.warn('Could not read this workspace\'s identity for .xano/sync_state.json, so this push is not checked for conflicts and sends every changed file')
+  }
+
   let loadedState: null | SyncTargetState = null
   if (resolvedTarget) {
     loadedState = loadSyncState(inputDir, resolvedTarget, (message) => command.warn(message))
@@ -1347,7 +1392,16 @@ export async function executePush(
     log(ux.colorize('dim', '--env: the sync record does not track environment variables; comparing every file with the dry-run'))
   }
 
-  if (flags.fast && !flags.env && ctx.syncTarget && !knowledgeOnly) {
+  // DEV-9027: with a sync record, a partial push to a workspace sends only the files edited since the
+  // last pull or push, as --fast does. A file edited only on the server since (a UI user's change) is
+  // left alone instead of being pushed back over that change. --overwrite and --sync push as before.
+  const recordBaseline =
+    !flags.fast && !flags.sync && !flags.overwrite && !flags.env && ctx.syncTarget?.kind === 'workspace' && Boolean(loadedState)
+  if (recordBaseline && !knowledgeOnly) {
+    log(ux.colorize('dim', 'Pushing the files edited since the last pull or push (.xano/sync_state.json); --overwrite pushes every changed file'))
+  }
+
+  if ((flags.fast || recordBaseline) && !flags.env && ctx.syncTarget && !knowledgeOnly) {
     const useExport = Boolean(flags.refresh) || !resolvedTarget || !loadedState
     if (useExport) {
       let exportReason = 'No sync record for this workspace/branch; comparing against the server export'
@@ -1541,6 +1595,25 @@ export async function executePush(
     queryParams.set('protect_guids', protectGuidsParam)
   }
 
+  // DEV-9027: the server version each pushed file was last pulled or pushed at, so the server refuses
+  // the push when one of those objects changed there since. Only a workspace push has versions. The
+  // preview gets every compared document's base, when it fits. The push checks every file it sends
+  // that has a recorded version (`selectBase`, against the versions read right before it); a push
+  // whose moved objects do not fit one request is refused rather than sent unchecked.
+  const checksConflicts = !flags.overwrite && !knowledgeOnly && ctx.syncTarget?.kind === 'workspace' && Boolean(loadedState)
+  const baseBudget = Math.min(BASE_MAX_CHARS, 7000 - (queryParams.get('protect_guids')?.length ?? 0))
+  const baseFor = (entries: Array<{content: string; filePath: string}>): {base: string; checked: number} =>
+    checksConflicts
+      ? buildBase(entries.map((entry) => ({content: entry.content, relPath: toRelPath(inputDir, entry.filePath)})), loadedState?.files)
+      : {base: '', checked: 0}
+  const guidFiles = new Map<string, string>()
+  for (const entry of allDocumentEntries) {
+    const guid = guidOfContent(entry.content)
+    if (guid) guidFiles.set(guid, toRelPath(inputDir, entry.filePath))
+  }
+
+  const fileForGuid = (guid: string): string | undefined => guidFiles.get(guid)
+
   // ── Request headers ───────────────────────────────────────────────────
 
   const requestHeaders = {
@@ -1558,6 +1631,13 @@ export async function executePush(
     // Always request delete info in dry-run to show remote-only items
     // and to know what exists on the server for reference checking
     dryRunParams.set('delete', 'true')
+    const previewBase = baseFor(documentEntries)
+    if (previewBase.base && previewBase.base.length <= baseBudget) {
+      dryRunParams.set('base', previewBase.base)
+    } else if (previewBase.base) {
+      log(ux.colorize('dim', `The preview does not check ${previewBase.checked} objects for conflicts (their versions do not fit one request); the push checks the ones changed on the server`))
+    }
+
     const fullDryRunUrl = target.buildDryRunUrl(dryRunParams)!
 
     try {
@@ -1810,7 +1890,7 @@ export async function executePush(
           await confirmOrAbort(command, log)
         }
       } else {
-        await handleDryRunError(dryRunResponse, command, target, {log, verbose: flags.verbose})
+        await handleDryRunError(dryRunResponse, command, target, {fileForGuid, log, verbose: flags.verbose})
         // If we get here, the user confirmed to proceed without preview
       }
     } catch (error) {
@@ -1950,6 +2030,22 @@ export async function executePush(
   let pushResponse: Record<string, unknown> | undefined
 
   if (!knowledgeOnly && multidoc) {
+    if (checksConflicts) {
+      const base = selectBase({
+        budget: baseBudget,
+        current: await fetchCurrentVersions(ctx, accessToken, flags.verbose, verboseFetch),
+        entries: sent.map((entry) => ({content: entry.content, relPath: toRelPath(inputDir, entry.filePath)})),
+        recorded: loadedState?.files,
+      })
+      if (!base.fits) {
+        command.error(
+          `Push refused before sending: ${base.moved} of the objects it sends may have changed on the server since this directory last pulled or pushed them, and their versions do not fit one request, so the push cannot be checked for conflicts. Push fewer files at a time (-i), pull first (save your edits), or push with --overwrite.`,
+        )
+      }
+
+      if (base.base) queryParams.set('base', base.base)
+    }
+
     const apiUrl = target.buildPushUrl(queryParams)
 
     try {
@@ -1966,7 +2062,7 @@ export async function executePush(
 
       if (!response.ok) {
         const errorText = await response.text()
-        refuseIfExplained(command, target, response.status, errorText)
+        refuseIfExplained(command, target, response.status, errorText, fileForGuid)
         handlePushError(response, errorText, documentEntries, inputDir, command)
       }
 
@@ -1982,6 +2078,8 @@ export async function executePush(
           if (responseJson?.guid_map && Array.isArray(responseJson.guid_map)) {
             guidMap = responseJson.guid_map
           }
+
+          recordSentVersions(sentVersions, {documentFileMap, guidMap, inputDir, sent, versions: responseJson?.versions})
         } catch {
           if (flags.verbose) {
             log('Server response is not JSON; skipping GUID sync')
@@ -2519,7 +2617,13 @@ function formatFailureDuration(elapsedMs?: number): string {
 }
 
 /** Stop with the target's own guidance when it recognises this refusal. */
-function refuseIfExplained(command: Command, target: PushTarget, status: number, body: string): void {
+function refuseIfExplained(
+  command: Command,
+  target: PushTarget,
+  status: number,
+  body: string,
+  fileForGuid?: (guid: string) => string | undefined,
+): void {
   let message = body
   let payload: unknown
   try {
@@ -2531,6 +2635,8 @@ function refuseIfExplained(command: Command, target: PushTarget, status: number,
   }
 
   const refusal = payload as Record<string, unknown> | undefined
+  const conflict = pushConflictMessage(payload, fileForGuid)
+  if (conflict) command.error(conflict)
   if (status === 403 && refusal?.code === 'policy_gate') throw new PushPolicyGateError(refusal, message === body ? undefined : message)
   // The plan's policy cap: the platform's message names the plan, its cap and the remedy, and the
   // push itself would be refused the same way, so the preview stops here rather than skipping.
@@ -2551,10 +2657,10 @@ async function handleDryRunError(
   response: Response,
   command: Command,
   target: PushTarget,
-  {log, verbose}: {log: (msg: string) => void; verbose: boolean},
+  {fileForGuid, log, verbose}: {fileForGuid?: (guid: string) => string | undefined; log: (msg: string) => void; verbose: boolean},
 ): Promise<void> {
   const errorText = await response.text()
-  refuseIfExplained(command, target, response.status, errorText)
+  refuseIfExplained(command, target, response.status, errorText, fileForGuid)
 
   if (response.status === 404) {
     try {

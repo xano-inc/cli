@@ -12,7 +12,16 @@ export interface SyncFileEntry {
   id?: number
   key: string
   sha256: string
+  /**
+   * The server's version of the object when this file was last pulled or pushed (DEV-9027), from
+   * `GET /workspace/{id}/multidoc/versions` or a push's `versions`. Sent back as the push's `base`,
+   * so the server refuses the push when the object changed there since.
+   */
+  version?: string
 }
+
+/** A version token as the server issues it. */
+export const VERSION_PATTERN = /^[0-9a-f]{16}$/
 
 export interface SyncTargetIdentity {
   branch: string
@@ -82,6 +91,10 @@ function parseFileEntry(value: unknown): null | SyncFileEntry {
   const entry: SyncFileEntry = {key: value.key, sha256: value.sha256.toLowerCase()}
   if (typeof value.id === 'number' && Number.isInteger(value.id)) {
     entry.id = value.id
+  }
+
+  if (typeof value.version === 'string' && VERSION_PATTERN.test(value.version)) {
+    entry.version = value.version
   }
 
   return entry
@@ -347,11 +360,36 @@ function mergeFileEntries(
     if (previous && previous.key === entry.key && entry.id === undefined && previous.id !== undefined) {
       files[relPath] = {...entry, id: previous.id}
     } else {
-      files[relPath] = entry.id === undefined ? {key: entry.key, sha256: entry.sha256} : {...entry}
+      files[relPath] = entry.id === undefined ? withoutId(entry) : {...entry}
     }
   }
 
   return files
+}
+
+function withoutId(entry: SyncFileEntry): SyncFileEntry {
+  return entry.version === undefined
+    ? {key: entry.key, sha256: entry.sha256}
+    : {key: entry.key, sha256: entry.sha256, version: entry.version}
+}
+
+/**
+ * The entries with each file's `version` set from `versionOf` (relPath => version), or removed
+ * where it answers undefined. A version that is not a server token is dropped.
+ */
+export function withVersions(
+  entries: Record<string, SyncFileEntry>,
+  versionOf: (relPath: string) => string | undefined,
+): Record<string, SyncFileEntry> {
+  const out: Record<string, SyncFileEntry> = {}
+  for (const [relPath, entry] of Object.entries(entries)) {
+    const rest: SyncFileEntry = {...entry}
+    delete rest.version
+    const version = versionOf(relPath)
+    out[relPath] = version !== undefined && VERSION_PATTERN.test(version) ? {...rest, version} : rest
+  }
+
+  return out
 }
 
 function cleanupTempFiles(dir: string, keep?: string): void {
@@ -382,6 +420,17 @@ export function saveSyncState(
 ): void {
   const stateDir = join(dir, SYNC_STATE_DIR)
   fs.mkdirSync(stateDir, {recursive: true})
+  // The record is this working copy's own state (DEV-9027: every workspace pull writes it). Committed,
+  // another checkout or a CI job would push against versions this copy recorded and be refused as a
+  // conflict. A `*` ignore inside .xano/ keeps git out of it without touching the project's .gitignore.
+  const ignore = join(stateDir, '.gitignore')
+  if (!fs.existsSync(ignore)) {
+    try {
+      fs.writeFileSync(ignore, '*\n', 'utf8')
+    } catch {
+      // Best effort: the record still works without it.
+    }
+  }
 
   const existing = readSyncStateFile(dir)
   const targets = existing?.targets ? [...existing.targets] : []

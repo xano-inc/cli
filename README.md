@@ -208,7 +208,7 @@ xano workspace pull -b dev                               # Specific branch
 xano workspace pull -b ''                                # The live branch, whatever the profile's branch
 xano workspace pull --env --records                      # Include env vars and table records
 xano workspace pull --draft                              # Include draft changes
-xano workspace pull --sync-state                         # Write .xano/sync_state.json; later pulls keep it current
+xano workspace pull --no-sync-state                      # Skip writing .xano/sync_state.json (written by default)
 
 # Push local files to workspace (defaults to current directory, only changed files)
 xano workspace push
@@ -263,16 +263,25 @@ matches your target workspace.
 
 ### `.xano/sync_state.json`
 
+**Conflict check (DEV-9027).** A workspace pull records each object's server version in the record.
+A workspace push from that directory then sends only the files edited since the last pull or push,
+and the server refuses it when one of them changed on the server since (a teammate's edit in the
+Xano UI, another tool's push): the CLI names each conflict and its file. Leave those files out with
+`-e`, or replace the server version with `--overwrite`. `xano workspace pull` takes the server version,
+but it rewrites every file in the directory, so save (commit) your local edits first. A file that
+already matches the server's new version (a teammate's change that reached you through git) is
+refused the same way until you pull.
+
 `--fast` skips files whose contents still match a local sync
 record at `<push dir>/.xano/sync_state.json`. The file is per-working-copy
-state: it should not be committed. Ignoring it is up to you (the CLI never
-edits `.gitignore` or any other VCS ignore file).
+state: it should not be committed. The CLI writes `.xano/.gitignore` (`*`) whenever it saves
+the record and that file is missing, so git leaves the directory out; it never edits your own `.gitignore`.
 
-The record is created by `workspace pull --sync-state`, `sandbox pull --sync-state`,
+The record is created by every `workspace pull` (unless `--no-sync-state`), `sandbox pull --sync-state`,
 `workspace push --fast`, or `sandbox push --fast`.
 Once it exists, every successful workspace or sandbox push or pull updates it. A successful
 `workspace push --sync --delete` or `sandbox push --sync --delete` also removes entries for
-files deleted locally, which clears the "deleted locally" note. A default push or pull does
+files deleted locally, which clears the "deleted locally" note. A default push or sandbox pull does
 not create it. `--dry-run` never writes it, and neither does `pull --draft`, because
 `--fast` compares against published versions. Push records the exact bytes it sent, so a
 file edited while a push runs is sent again by the next `--fast` push. Delete the file to turn this off; the next
