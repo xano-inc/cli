@@ -26,7 +26,8 @@ describe('workspace pull policy files', () => {
     requested = []
     command = Object.assign(new Pull([], {} as Config), {
       log: (message: string) => logs.push(message),
-      parse: async () => ({flags: {directory, draft: false, env: false, records: false}}),
+      // These cases are about policy files; the sync record (written by default, DEV-9027) is tested elsewhere.
+      parse: async () => ({flags: {directory, draft: false, env: false, records: false, 'sync-state': false}}),
       resolveProfile: () => ({profile: {access_token: 'test', instance_origin: 'https://test.example', workspace: '1'}}),
       async verboseFetch(url: string) {
         requested.push(new URL(url))

@@ -75,7 +75,10 @@ Push only files that changed since the last sync, and write .xano/sync_state.jso
 Re-compare local files against the server export, then push changes
 `,
     `$ xano workspace push --no-fast
-Push without --fast even when profile.yaml sets fast: true
+Push without --fast even when profile.yaml sets fast: true (a directory with .xano/sync_state.json still sends only the files edited since the last pull or push; --overwrite sends every changed file)
+`,
+    `$ xano workspace push --overwrite
+Push over objects changed on the server since the last pull (skips the conflict check)
 `,
     `$ xano workspace push --writeback
 Push and write server-formatted XanoScript back to local files
@@ -156,7 +159,7 @@ Full sync including knowledge files; removes server objects not present locally
     fast: Flags.boolean({
       allowNo: true,
       description:
-        'Skip files whose contents match .xano/sync_state.json, and write or update that record. Without a record, compares against the server export once. Can be set as `fast: true` in profile.yaml.',
+        'Skip files whose contents match .xano/sync_state.json, and write or update that record. Without a record, compares against the server export once. Can be set as `fast: true` in profile.yaml. With a record, a push without --fast also sends only the files edited since the last pull or push, and checks them for conflicts.',
       required: false,
     }),
     force: Flags.boolean({
@@ -189,6 +192,12 @@ Full sync including knowledge files; removes server objects not present locally
       default: 'summary',
       description: 'Output format; JSON retains the complete import feedback',
       options: ['summary', 'json'],
+      required: false,
+    }),
+    overwrite: Flags.boolean({
+      default: false,
+      description:
+        '[CRITICAL] STOP and confirm with the user before running. Push even when an object changed on the server since this directory last pulled or pushed it, replacing that change. Without it, a push from a directory with .xano/sync_state.json is refused for such an object.',
       required: false,
     }),
     'policy-override': Flags.string({description: 'Override a blocking live-branch policy gate with an audited reason (requires workspace:policy update)', hidden: true}),
@@ -321,6 +330,7 @@ Full sync including knowledge files; removes server objects not present locally
       force: flags.force,
       guids: flags.guids,
       include: flags.include,
+      overwrite: flags.overwrite,
       records: flags.records,
       refresh: flags.refresh,
       sync: flags.sync,
