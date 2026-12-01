@@ -497,14 +497,18 @@ export default abstract class BaseCommand extends Command {
 
     const startTime = Date.now()
     let response: Response
+    // Whether THIS attempt sent the dispatcher. Concurrent requests (resolveTarget's
+    // Promise.all, the first requests of a workspace push) can all go out before the
+    // first rejection flips the flag, so the retry must not read the flag (DEV-10335).
+    const sentDispatcher = dispatcherSupported
     try {
-      response = await fetch(url, buildFetchOptions(dispatcherSupported))
+      response = await fetch(url, buildFetchOptions(sentDispatcher))
     } catch (error) {
       // Node 26+ rejects our userland-undici dispatcher with UND_ERR_INVALID_ARG,
       // surfaced only as "fetch failed" (DEV-7773). Disable it for the rest of the
       // process and retry once without it; the AbortSignal.timeout ceiling above
       // still bounds the request, so the large-push protection is preserved.
-      if (dispatcherSupported && isInvalidDispatcherError(error)) {
+      if (sentDispatcher && isInvalidDispatcherError(error)) {
         dispatcherSupported = false
         if (verbose) {
           logDiagnostic('  (this Node runtime rejected undici dispatcher; retrying without it — see DEV-7773)')
