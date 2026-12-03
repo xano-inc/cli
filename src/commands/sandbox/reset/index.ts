@@ -1,11 +1,11 @@
 import {Flags} from '@oclif/core'
 import {dirname} from 'node:path'
 
-import BaseCommand from '../../../base-command.js'
+import SandboxCommand from '../../../sandbox-command.js'
 import {pushKnowledge} from '../../../utils/knowledge-sync.js'
 import {invalidateSandboxMarkerForOrigin} from '../../../utils/sandbox-marker.js'
 
-export default class SandboxReset extends BaseCommand {
+export default class SandboxReset extends SandboxCommand {
   static description =
     '[CRITICAL] NEVER run without explicit user confirmation; this clears all workspace data and drafts. Resets your sandbox environment.'
   static examples = [
@@ -16,7 +16,7 @@ Sandbox environment has been reset.
     `$ xano sandbox reset --force`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     force: Flags.boolean({
       char: 'f',
       default: false,

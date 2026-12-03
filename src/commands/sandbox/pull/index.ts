@@ -3,7 +3,7 @@ import snakeCase from 'lodash.snakecase'
 import * as fs from 'node:fs'
 import path from 'node:path'
 
-import BaseCommand from '../../../base-command.js'
+import SandboxCommand from '../../../sandbox-command.js'
 import {
   buildApiGroupFolderResolver,
   buildChannelServerResolver,
@@ -31,7 +31,8 @@ export function syncStateAction(flag: boolean, dir: string, draft: boolean): 'dr
   return draft ? 'draft' : 'write'
 }
 
-export default class SandboxPull extends BaseCommand {
+export default class SandboxPull extends SandboxCommand {
+  static override deprecationOptions = {to: 'ephemeral pull'}
   static override description = 'Pull documents from your sandbox environment and split into individual files'
   static override examples = [
     `$ xano sandbox pull
@@ -46,7 +47,7 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
 `,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     directory: Flags.string({
       char: 'd',
       default: '.',

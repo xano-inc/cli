@@ -1,8 +1,9 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../base-command.js'
+import SandboxCommand from '../../../sandbox-command.js'
 
-export default class SandboxGet extends BaseCommand {
+export default class SandboxGet extends SandboxCommand {
+  static override deprecationOptions = {to: 'ephemeral get'}
   static description = 'Get your sandbox environment (creates one if it does not exist)'
   static examples = [
     `$ xano sandbox get
@@ -13,7 +14,7 @@ Sandbox Environment: (tc24-abcd-x1y2)
     `$ xano sandbox get -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     output: Flags.string({
       char: 'o',
       default: 'summary',
