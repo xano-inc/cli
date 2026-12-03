@@ -68,6 +68,13 @@ describe('sandbox commands are hidden and deprecated', () => {
     expect(notice).to.contain('Use "xano ephemeral push" instead')
   })
 
+  it('points sandbox impersonate, an alias of review, at ephemeral impersonate', async () => {
+    const {stderr} = await runCommand('sandbox impersonate')
+    const notice = unwrap(stderr)
+    expect(notice).to.contain('"xano sandbox impersonate" is deprecated')
+    expect(notice).to.contain('Use "xano ephemeral impersonate" instead')
+  })
+
   it('points a sandbox command without an equivalent at the ephemeral commands', async () => {
     const {stderr} = await runCommand('sandbox env list')
     const notice = unwrap(stderr)
