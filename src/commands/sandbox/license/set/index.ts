@@ -2,9 +2,9 @@ import {Flags} from '@oclif/core'
 import * as fs from 'node:fs'
 import path from 'node:path'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
-export default class SandboxLicenseSet extends BaseCommand {
+export default class SandboxLicenseSet extends SandboxCommand {
   static description = 'Set/update the license for a sandbox environment'
   static examples = [
     `$ xano sandbox license set
@@ -15,7 +15,7 @@ Reads from license_<tenant>.yaml
     `$ xano sandbox license set -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     clean: Flags.boolean({
       default: false,
       description:

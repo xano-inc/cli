@@ -183,6 +183,7 @@ export default class MyCommand extends BaseCommand {
 | Class | Location | Purpose |
 |-------|----------|---------|
 | `BaseCommand` | `src/base-command.ts` | All commands - provides `-p/--profile` flag, credential loading |
+| `SandboxCommand` | `src/sandbox-command.ts` | Deprecated `sandbox *` commands (DEV-10479) - hidden from help; each run prints a deprecation notice pointing at `deprecationOptions.to` (the ephemeral equivalent) or at `xano ephemeral --help` |
 | `PolicyCommand` | `src/policy-command.ts` | `policy *` commands and `skills pull` - shared `-w/-b/-o` flags, `policyTarget(flags, route?)` (workspace, branch, request), `readSource`; each command owns its `run()`; operational errors exit 1 |
 
 ### Credential & Profile Resolution

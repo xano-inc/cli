@@ -3,12 +3,13 @@ import * as fs from 'node:fs'
 import {basename, dirname, relative, resolve} from 'node:path'
 import open from 'open'
 
-import BaseCommand from '../../../base-command.js'
+import SandboxCommand from '../../../sandbox-command.js'
 import {formatWorkspacePushDefaultsBanner, resolvePushDefaults} from '../../../utils/local-config.js'
 import {executePush, type PushFlags, type PushTarget} from '../../../utils/multidoc-push.js'
 import {policiesSkippedNotice} from '../../../utils/policy/feedback.js'
 
-export default class SandboxPush extends BaseCommand {
+export default class SandboxPush extends SandboxCommand {
+  static override deprecationOptions = {to: 'ephemeral push'}
   static override description =
     '[IMPORTANT] ALWAYS run --dry-run first and show the user the output before pushing. Push local documents to your sandbox environment via multidoc import. By default, only changed files are pushed (partial mode). Use --sync to push all files. Shows a preview of changes before pushing unless --force is specified. Use --dry-run to preview only. Include/exclude glob filters are intentionally not supported on sandbox push — partial pushes can hide deletions during review and lead to data loss when promoted to the workspace. Pushing into a sandbox that currently holds a different workspace will prompt for confirmation; run `xano sandbox reset` first to start clean.'
   static override examples = [
@@ -49,7 +50,7 @@ Push and open sandbox review in the browser
 `,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     delete: Flags.boolean({
       default: false,
       description: 'Delete sandbox objects not included in the push (requires --sync)',

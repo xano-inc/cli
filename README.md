@@ -971,7 +971,14 @@ xano ephemeral static_host build delete <tenant_name> -H default --build_id 52
 > Static hosting is currently available for **local** tenants. Remote (tier2/tier3)
 > tenants are not yet supported and will return an error.
 
-### Sandbox
+### Sandbox (deprecated)
+
+> **Deprecated:** the `sandbox` commands are hidden from `xano --help` and will be removed in a
+> future release. Use the [ephemeral tenant commands](#ephemeral-tenants) instead. The sandbox
+> commands still work as before, but each run prints a deprecation notice to stderr naming its
+> replacement: `sandbox push`, `pull`, `get` and `delete` point to the `ephemeral` command of the
+> same name, `sandbox review` and `impersonate` to `ephemeral impersonate`, and the rest to
+> `xano ephemeral --help`.
 
 Manage your sandbox tenant. Each user has a single sandbox tenant that is auto-provisioned on first use.
 

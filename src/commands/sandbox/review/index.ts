@@ -1,13 +1,14 @@
 import {Flags} from '@oclif/core'
 import open from 'open'
 
-import BaseCommand from '../../../base-command.js'
+import SandboxCommand from '../../../sandbox-command.js'
 
 interface ImpersonateResponse {
   _ti: string
 }
 
-export default class SandboxReview extends BaseCommand {
+export default class SandboxReview extends SandboxCommand {
+  static override deprecationOptions = {to: 'ephemeral impersonate'}
   static description = 'Open your sandbox environment in the browser to review and promote changes'
 static examples = [
     `$ xano sandbox review
@@ -19,7 +20,7 @@ Review session started!
     `$ xano sandbox review --insecure`,
   ]
 static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     insecure: Flags.boolean({
       char: 'k',
       default: false,

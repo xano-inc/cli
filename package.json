@@ -72,13 +72,16 @@
         "description": "Manage workspace branches"
       },
       "sandbox": {
-        "description": "Manage your sandbox environment"
+        "description": "Manage your sandbox environment",
+        "hidden": true
       },
       "sandbox:unit_test": {
-        "description": "Manage and run unit tests for your sandbox environment"
+        "description": "Manage and run unit tests for your sandbox environment",
+        "hidden": true
       },
       "sandbox:workflow_test": {
-        "description": "Manage and run workflow tests for your sandbox environment"
+        "description": "Manage and run workflow tests for your sandbox environment",
+        "hidden": true
       },
       "function": {
         "description": "Manage reusable functions in a workspace"
