@@ -196,7 +196,13 @@ static override flags = {
     try {
       execFileSync('git', buildCloneArgs(url, ref, cloneTarget), {stdio: verbose ? 'inherit' : 'pipe'})
     } catch (error) {
-      this.error(`Failed to clone repository: ${(error as Error).message}`)
+      // The child-process error repeats the argv, whose URL carries the token
+      let message = (error as Error).message.replaceAll(url, cloneUrl)
+      if (token) {
+        message = message.replaceAll(token, '***')
+      }
+
+      this.error(`Failed to clone repository: ${message}`)
     }
 
     return cloneTarget

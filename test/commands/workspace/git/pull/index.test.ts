@@ -163,6 +163,15 @@ describe('workspace git pull', () => {
       const message = await pullError({branch: '--upload-pack=touch', repo})
       expect(message).to.contain('Failed to clone repository').and.to.contain('--upload-pack=touch not found')
     })
+
+    for (const token of ['glpat-SECRET123', 'se@cr:et/1']) {
+      it(`keeps the token out of a clone failure message (${token})`, async () => {
+        const message = await pullError({repo: 'https://example.invalid/owner/repo.git', token})
+        expect(message).to.contain('Failed to clone repository').and.to.contain('https://example.invalid/owner/repo.git')
+        expect(message).not.to.contain(token)
+        expect(message).not.to.contain(encodeURIComponent(token))
+      })
+    }
   })
 
   describe('GitHub tarball', () => {
