@@ -14,7 +14,7 @@ function git(dir: string, ...args: string[]): void {
 // DEV-10580: `workspace git pull` ran `git clone` and `tar` through a shell, so a pasted repo link or
 // ref could run commands. These cases run the real git and tar against local repositories only.
 describe('workspace git pull', () => {
-  const ENV_KEYS = ['GIT_ALLOW_PROTOCOL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GITHUB_TOKEN', 'TMPDIR']
+  const ENV_KEYS = ['GIT_ALLOW_PROTOCOL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GITHUB_TOKEN', 'PATH', 'TMPDIR']
   const cwd = process.cwd()
   const savedFetch = globalThis.fetch
   let savedEnv: Record<string, string | undefined>
@@ -31,15 +31,16 @@ describe('workspace git pull', () => {
     return command.run()
   }
 
-  async function pullError(flags: Record<string, unknown>): Promise<string> {
+  /** The pull's error message, or undefined when it succeeded. */
+  async function attempt(flags: Record<string, unknown>): Promise<string | undefined> {
     try {
       await pull(flags)
     } catch (error) {
       return (error as Error).message
     }
-
-    throw new Error('expected the pull to fail')
   }
+
+  const injected = (name = 'PWNED') => fs.existsSync(path.join(sandbox, name))
 
   /** A local repository whose `main` holds function/hello.xs and whose `release` holds function/shipped.xs. */
   function makeRepo(): string {
@@ -131,47 +132,63 @@ describe('workspace git pull', () => {
     ] as const) {
       it(`never runs a command injected into the repo URL (${shape})`, async () => {
         const repo = makeRepo()
-        const message = await pullError({repo: payload(repo, marker('PWNED'))})
+        const message = await attempt({repo: payload(repo, marker('PWNED'))})
+        expect(injected(), 'the injected command ran').to.equal(false)
         expect(message).to.contain('Failed to clone repository')
-        expect(fs.existsSync(marker('PWNED')), 'the injected command ran').to.equal(false)
       })
     }
 
     it('never runs a command injected into --branch', async () => {
       const repo = makeRepo()
-      const message = await pullError({branch: `main;touch ${marker('PWNED')}`, repo})
+      const message = await attempt({branch: `main;touch ${marker('PWNED')}`, repo})
+      expect(injected(), 'the injected command ran').to.equal(false)
       expect(message).to.contain('Failed to clone repository')
-      expect(fs.existsSync(marker('PWNED')), 'the injected command ran').to.equal(false)
     })
 
     it('never runs a command injected into a GitLab /-/tree/<ref>/ segment', async () => {
-      const message = await pullError({repo: "https://gitlab.com/owner/repo/-/tree/main;touch$IFS'PWNED'/path"})
+      const message = await attempt({repo: "https://gitlab.com/owner/repo/-/tree/main;touch$IFS'PWNED'/path"})
+      expect(injected(), 'the injected command ran').to.equal(false)
       expect(message).to.contain('Failed to clone repository')
-      expect(fs.existsSync(marker('PWNED')), 'the injected command ran').to.equal(false)
     })
 
     it('refuses an ext:: URL even when the local git config allows that transport', async () => {
       delete process.env.GIT_ALLOW_PROTOCOL
       Object.assign(process.env, {GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'protocol.ext.allow', GIT_CONFIG_VALUE_0: 'always'})
-      const message = await pullError({repo: `ext::sh -c touch% ${marker('PWNED')}`})
+      const message = await attempt({repo: `ext::sh -c touch% ${marker('PWNED')}`})
+      expect(injected(), 'the ext:: command ran').to.equal(false)
       expect(message).to.contain('Failed to clone repository')
-      expect(fs.existsSync(marker('PWNED')), 'the ext:: command ran').to.equal(false)
     })
 
     it('reads a ref starting with - as a ref, not an option', async () => {
       const repo = makeRepo()
-      const message = await pullError({branch: '--upload-pack=touch', repo})
+      const message = await attempt({branch: '--upload-pack=touch', repo})
       expect(message).to.contain('Failed to clone repository').and.to.contain('--upload-pack=touch not found')
     })
 
     for (const token of ['glpat-SECRET123', 'se@cr:et/1']) {
       it(`keeps the token out of a clone failure message (${token})`, async () => {
-        const message = await pullError({repo: 'https://example.invalid/owner/repo.git', token})
+        const message = await attempt({repo: 'https://example.invalid/owner/repo.git', token})
         expect(message).to.contain('Failed to clone repository').and.to.contain('https://example.invalid/owner/repo.git')
         expect(message).not.to.contain(token)
         expect(message).not.to.contain(encodeURIComponent(token))
       })
     }
+
+    it('masks the token where git itself prints the URL', async () => {
+      // Stands in for git answering a server that asks for a password, with the message git prints
+      // (`fatal: could not read Password for 'https://<token>@gitlab.com': terminal prompts disabled`)
+      const bin = path.join(sandbox, 'bin')
+      fs.mkdirSync(bin)
+      fs.writeFileSync(
+        path.join(bin, 'git'),
+        '#!/bin/sh\nfor a in "$@"; do case "$a" in https://*) echo "fatal: could not read Password for \'$(echo "$a" | cut -d/ -f1-3)\': terminal prompts disabled" >&2 ;; esac; done\nexit 128\n',
+        {mode: 0o755},
+      )
+      process.env.PATH = `${bin}${path.delimiter}${savedEnv.PATH}`
+      const message = await attempt({repo: 'https://gitlab.com/owner/repo.git', token: 'glpat-SECRET123'})
+      expect(message).to.contain("could not read Password for 'https://***@gitlab.com'")
+      expect(message).not.to.contain('glpat-SECRET123')
+    })
   })
 
   describe('GitHub tarball', () => {
@@ -193,10 +210,11 @@ describe('workspace git pull', () => {
       fs.mkdirSync(temp)
       process.env.TMPDIR = temp
 
-      await pull({repo: 'https://github.com/owner/repo/tree/main'})
+      const failure = await attempt({repo: 'https://github.com/owner/repo/tree/main'})
+      expect(injected(), 'the shell expanded the archive path').to.equal(false)
+      expect(failure).to.equal(undefined)
       expect(requested).to.deep.equal(['https://api.github.com/repos/owner/repo/tarball/main'])
       expect(pulled()).to.deep.equal(['hello.xs'])
-      expect(fs.existsSync(marker('PWNED')), 'the shell expanded the archive path').to.equal(false)
     })
   })
 })
