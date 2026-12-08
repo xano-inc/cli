@@ -1,6 +1,6 @@
 import {Flags} from '@oclif/core'
 import snakeCase from 'lodash.snakecase'
-import {execSync} from 'node:child_process'
+import {execFileSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import path from 'node:path'
@@ -13,6 +13,23 @@ import {
   type ParsedDocument,
   parseDocument,
 } from '../../../../utils/document-parser.js'
+
+/**
+ * The argv for a shallow `git clone`, run without a shell (DEV-10580). The URL and ref come from
+ * the user's input (often a pasted link), so each one is its own argument: the ref rides in
+ * `--branch=<ref>` and the URL and target follow `--`, so a value starting with `-` is never read
+ * as an option. `protocol.ext.allow=never` keeps an `ext::` URL from running a command even when
+ * a local git config allows that transport.
+ */
+export function buildCloneArgs(url: string, ref: string, target: string): string[] {
+  const args = ['-c', 'protocol.ext.allow=never', 'clone', '--depth', '1']
+  if (ref) {
+    args.push(`--branch=${ref}`)
+  }
+
+  args.push('--', url, target)
+  return args
+}
 
 interface RepoInfo {
   host: 'github' | 'gitlab' | 'other'
@@ -170,20 +187,14 @@ static override flags = {
       url = parsed.toString()
     }
 
-    const args = ['git', 'clone', '--depth', '1']
-    if (ref) {
-      args.push('--branch', ref)
-    }
-
     const cloneTarget = path.join(tempDir, 'repo')
-    args.push(url, cloneTarget)
 
     if (verbose) {
       this.log(`Cloning ${cloneUrl}...`)
     }
 
     try {
-      execSync(args.join(' '), {stdio: verbose ? 'inherit' : 'pipe'})
+      execFileSync('git', buildCloneArgs(url, ref, cloneTarget), {stdio: verbose ? 'inherit' : 'pipe'})
     } catch (error) {
       this.error(`Failed to clone repository: ${(error as Error).message}`)
     }
@@ -261,7 +272,7 @@ static override flags = {
     fs.mkdirSync(extractDir, {recursive: true})
 
     try {
-      execSync(`tar xzf "${tarballPath}" -C "${extractDir}"`, {stdio: verbose ? 'inherit' : 'pipe'})
+      execFileSync('tar', ['xzf', tarballPath, '-C', extractDir], {stdio: verbose ? 'inherit' : 'pipe'})
     } catch (error) {
       this.error(`Failed to extract tarball: ${(error as Error).message}`)
     }
