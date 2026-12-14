@@ -47,7 +47,7 @@ The Metadata API pages unevenly, so `list` commands differ in what they expose. 
 |---|---|---|
 | `function list`, `unit_test list`, `workflow_test list` (plus `sandbox` / `tenant` variants) | `--page`, `--per_page` | `Page 2 · 50 shown · next: --page 3` |
 | `static_host list`, `static_host build list` (plus `ephemeral` variants) | `--page` only | `Page 2 · 100 shown · 340 total` |
-| `branch list`, `workspace list`, `tenant snapshot list`, `sandbox env list`, `tenant env list` | none | `12 branches` |
+| `branch list`, `workspace list`, `sandbox env list`, `tenant env list` | none | `12 branches` |
 | `tenant list`, `release list`, `platform list`, `tenant cluster list`, `ephemeral list` | none | none |
 | `tenant backup list` | `--page` only (pre-existing) | none |
 
@@ -109,6 +109,14 @@ without an interactive terminal:
 ```bash
 echo "$CODE" | xano auth --no-browser -i my-instance -w 5 -b dev -p staging
 ```
+
+A new Xano account gets its first instance from its free trial. When the
+account you sign in with (or sign up with, from the browser login) has no
+instance yet, the CLI's browser sign-in page links to the trial at `<origin>/trial`, and
+`xano auth` prints that link and asks to check again once your trial instance
+is ready. A non-interactive run (`--code`, piped stdin, `--json`) stops instead
+with the trial link and the error code `no_instance`; start the trial, then
+run `xano auth` again.
 
 If you can't run `xano auth` at all, you can always create a profile manually
 with a Metadata API token from the Xano dashboard — see
@@ -197,14 +205,16 @@ xano workspace delete -w <workspace_id> --force
 xano workspace pull
 xano workspace pull -d ./my-workspace                    # Specify output directory
 xano workspace pull -b dev                               # Specific branch
+xano workspace pull -b ''                                # The live branch, whatever the profile's branch
 xano workspace pull --env --records                      # Include env vars and table records
 xano workspace pull --draft                              # Include draft changes
-xano workspace pull --sync-state                         # Write .xano/sync_state.json; later pulls keep it current
+xano workspace pull --no-sync-state                      # Skip writing .xano/sync_state.json (written by default)
 
 # Push local files to workspace (defaults to current directory, only changed files)
 xano workspace push
 xano workspace push -d ./my-workspace                    # Push from a specific directory
 xano workspace push -b dev
+xano workspace push -b ''                                # The live branch, whatever the profile's branch
 xano workspace push --sync                               # Full push — send all files, not just changed ones
 xano workspace push --sync --delete                      # Full push + delete remote objects not included
 xano workspace push --dry-run                            # Preview changes without pushing
@@ -222,6 +232,7 @@ xano workspace push --force                              # Skip preview and conf
 xano workspace push -i "function/*"                      # Push only matching files
 xano workspace push -e "table/*"                         # Push all files except tables
 xano workspace push -i "function/*" -e "**/test*"        # Include functions, exclude tests
+xano workspace push -o json                              # One JSON document: the preview (with --dry-run) or the import result
 
 # Pull from a git repository to local files (defaults to current directory)
 xano workspace git pull -r https://github.com/owner/repo
@@ -252,16 +263,25 @@ matches your target workspace.
 
 ### `.xano/sync_state.json`
 
+**Conflict check (DEV-9027).** A workspace pull records each object's server version in the record.
+A workspace push from that directory then sends only the files edited since the last pull or push,
+and the server refuses it when one of them changed on the server since (a teammate's edit in the
+Xano UI, another tool's push): the CLI names each conflict and its file. Leave those files out with
+`-e`, or replace the server version with `--overwrite`. `xano workspace pull` takes the server version,
+but it rewrites every file in the directory, so save (commit) your local edits first. A file that
+already matches the server's new version (a teammate's change that reached you through git) is
+refused the same way until you pull.
+
 `--fast` skips files whose contents still match a local sync
 record at `<push dir>/.xano/sync_state.json`. The file is per-working-copy
-state: it should not be committed. Ignoring it is up to you (the CLI never
-edits `.gitignore` or any other VCS ignore file).
+state: it should not be committed. The CLI writes `.xano/.gitignore` (`*`) whenever it saves
+the record and that file is missing, so git leaves the directory out; it never edits your own `.gitignore`.
 
-The record is created by `workspace pull --sync-state`, `sandbox pull --sync-state`,
+The record is created by every `workspace pull` (unless `--no-sync-state`), `sandbox pull --sync-state`,
 `workspace push --fast`, or `sandbox push --fast`.
 Once it exists, every successful workspace or sandbox push or pull updates it. A successful
 `workspace push --sync --delete` or `sandbox push --sync --delete` also removes entries for
-files deleted locally, which clears the "deleted locally" note. A default push or pull does
+files deleted locally, which clears the "deleted locally" note. A default push or sandbox pull does
 not create it. `--dry-run` never writes it, and neither does `pull --draft`, because
 `--fast` compares against published versions. Push records the exact bytes it sent, so a
 file edited while a push runs is sent again by the next `--fast` push. Delete the file to turn this off; the next
@@ -443,6 +463,42 @@ when the function returns an error status.
 > action on your workspace role. If your access token's role lacks run/debug, the call is
 > denied with an access error — grant run/debug to the role (or use a token whose role has
 > it). `function list`/`get`/`create`/`edit` only need the Function permission.
+
+### Tables
+
+```bash
+# Export a table's audit trail (newest first; by table name or ID)
+xano table audit users                                  # the 50 newest events, as JSON
+xano table audit users --all -o csv -f users_audit.csv  # every event, as CSV, to a file
+xano table audit 42 --record 17 --op update --all       # every update of record 17
+xano table audit users --limit 100 --before 98765       # the page after cursor 98765
+xano table audit users --datasource test --all          # the trail on the 'test' data source
+```
+
+`table audit` is read-only: it exports what the database recorded for auditors and scripts.
+Auditing itself is turned on and off in the table's XanoScript `audit` block
+(`audit = {enabled: true, mask: [...], exclude: [...]}`) and goes through `workspace push`/`pull`.
+
+| Flag | Meaning |
+| --- | --- |
+| `--record <id>` | only the events of this record |
+| `--op <op>` | only `insert`, `update`, `delete`, `truncate` or `system` events |
+| `--limit <n>` | events per request (page size), 1-100, default 50. Without `--all` it is the number of events returned |
+| `--before <cursor>` | start after this cursor (the `next` value of a previous page) |
+| `--all` | follow the `next` cursor until every matching event is fetched |
+| `--datasource <label>` | read the trail of a non-live data source (sends `X-Data-Source`; default `live`) |
+| `-o, --output json\|csv` | `json` (default): the route's response (`enabled`, `available`, `log_table`, `items`, `next`), with every page's `items` joined under `--all`. `csv`: a header and one row per event |
+| `-f, --file <path>` | write the export to a file instead of stdout |
+
+CSV columns, in order: `id, created_at, tx_id, op, record_id, changed, old, new, context, db_user,
+app_name, client_addr`. `created_at` is ISO 8601 UTC with milliseconds; `changed`, `old`, `new` and
+`context` (who made the change: source, user, endpoint) are JSON strings. Without `--all`, when more
+events remain the command prints `More events: rerun with --before <next>` on stderr. When auditing is
+off for the table it says so on stderr (events recorded while it was on are still exported).
+
+On a plan without Content Record Audit, a push that would turn a table's auditing on is refused, and
+the CLI prints `Content Record Audit is not included in this plan. Upgrade to Pro or above to audit a
+table.`
 
 ### Knowledge
 
@@ -654,9 +710,14 @@ xano tenant get <tenant_name>
 xano tenant create "My Tenant"
 xano tenant create "My Tenant" -d "Description" --type tier2 --cluster_id 1 --platform_id 5
 xano tenant create "My Tenant" --type tier2 --cluster_id 1 --license ./license.yaml
+xano tenant create "Production" --required_reviewers 1 --allow_deploy_bypass
+xano tenant create "Staging" --required_reviewers 0 --allow_quick_deploy
 
 # Edit a tenant
 xano tenant edit <tenant_name> --display "New Name" -d "New description"
+xano tenant edit <tenant_name> --required_reviewers 1
+xano tenant edit <tenant_name> --required_reviewers 0
+xano tenant edit <tenant_name> --allow_quick_deploy
 
 # Delete a tenant (confirmation required)
 xano tenant delete <tenant_name>
@@ -705,6 +766,65 @@ xano tenant deploy_release <tenant_name> --release v1.0
 
 # Deploy with a license override file (deploy_platform only)
 xano tenant deploy_platform <tenant_name> --platform_id 5 --license ./license.yaml
+```
+
+If a tenant has `required_reviewers` set above 0, `tenant deploy_release` fails with an
+error naming the `tenant_deploy_request` command to run instead — see below. A tenant
+with `allow_quick_deploy` enabled skips the gate entirely, regardless of
+`required_reviewers`.
+
+#### Tenant Deploy Requests
+
+When a tenant has `required_reviewers` set above 0 and `allow_quick_deploy` is off (see
+`tenant create`/`tenant edit` above), a release may only be deployed to it through an
+**approved deploy request**, requiring that many distinct reviewer approvals. An author
+with no deploy permission opens a request; a named reviewer who does hold deploy
+permission on the tenant votes to approve it, and once enough reviewers have approved,
+it deploys as part of that action. `allow_deploy_bypass` (set at `tenant create` time
+only) additionally allows an authorized user to skip a specific request's gate via
+`tenant_deploy_request bypass`, audited with a required reason.
+
+```bash
+# List deploy requests in a workspace (results show the target tenant and release)
+xano tenant_deploy_request list
+xano tenant_deploy_request list --tenant prod --status pending
+xano tenant_deploy_request list --tenant prod --release v1.2
+xano tenant_deploy_request list --to-review
+
+# Get details of a specific deploy request
+xano tenant_deploy_request get <id>
+
+# Open a deploy request (submits for review immediately unless --draft is passed)
+xano tenant_deploy_request create "Deploy v1.2 to prod" --tenant prod --release v1.2 --reviewers 12,45
+xano tenant_deploy_request create "Deploy v1.2 to prod" --tenant prod --release v1.2 --draft
+
+# Edit a deploy request's title, description or reviewers
+xano tenant_deploy_request edit <id> --title "Deploy v1.2.1 to prod"
+xano tenant_deploy_request edit <id> --reviewers 12,45,67
+
+# Change status: draft, submit, approve, request_changes, close, or reopen
+# (approve records one reviewer's vote; once enough votes are in it deploys the
+# release as part of that same call)
+xano tenant_deploy_request set_status <id> --status submit
+xano tenant_deploy_request set_status <id> --status approve
+xano tenant_deploy_request set_status <id> --status request_changes --reason "Needs a migration note"
+xano tenant_deploy_request set_status <id> --status close --reason "Superseded by a newer request"
+xano tenant_deploy_request set_status <id> --status reopen
+
+# Link a newer release to a request after changes were requested (author only)
+xano tenant_deploy_request revision <id> --release v1.2.1 --note "Added the missing migration"
+
+# Deploy past the approval gate under the deploy-bypass permission (requires the
+# tenant's allow_deploy_bypass to be enabled, and a separately-grantable RBAC
+# permission). Every use is audited.
+xano tenant_deploy_request bypass <id> --reason "Prod incident, reviewer unavailable"
+```
+
+CI example (e.g. a GitHub Action step):
+
+```bash
+xano tenant_deploy_request create "$PR_TITLE" --tenant prod --release v1.2 \
+  --description "$PR_BODY" --reviewers 12,45 -o json
 ```
 
 #### Tenant License
@@ -851,7 +971,14 @@ xano ephemeral static_host build delete <tenant_name> -H default --build_id 52
 > Static hosting is currently available for **local** tenants. Remote (tier2/tier3)
 > tenants are not yet supported and will return an error.
 
-### Sandbox
+### Sandbox (deprecated)
+
+> **Deprecated:** the `sandbox` commands are hidden from `xano --help` and will be removed in a
+> future release. Use the [ephemeral tenant commands](#ephemeral-tenants) instead. The sandbox
+> commands still work as before, but each run prints a deprecation notice to stderr naming its
+> replacement: `sandbox push`, `pull`, `get` and `delete` point to the `ephemeral` command of the
+> same name, `sandbox review` and `impersonate` to `ephemeral impersonate`, and the rest to
+> `xano ephemeral --help`.
 
 Manage your sandbox tenant. Each user has a single sandbox tenant that is auto-provisioned on first use.
 

@@ -1,4 +1,4 @@
-import {Command, ux} from '@oclif/core'
+import {Command, Errors, ux} from '@oclif/core'
 import {minimatch} from 'minimatch'
 import * as fs from 'node:fs'
 import {join, relative} from 'node:path'
@@ -26,6 +26,8 @@ import {
   fetchFormattedObjects,
   type ObjectGet,
 } from './object-fetch.js'
+import {BASE_MAX_CHARS, buildBase, guidOfContent, type ObjectVersionsResponse, pushConflictMessage, selectBase, versionsByGuid} from './object-versions.js'
+import {PushPolicyGateError} from './policy/push-gate.js'
 import {type BadIndex, type BadReference, checkReferences, checkTableIndexes} from './reference-checker.js'
 import {
   invalidateSandboxMarkerForOrigin,
@@ -33,21 +35,8 @@ import {
   sandboxMarkerExists,
   writeMarkerToken,
 } from './sandbox-marker.js'
-import {
-  hashBytes,
-  hashFile,
-  instanceHost,
-  loadSyncState,
-  recordEntriesForContents,
-  resolveTarget,
-  sandboxTargetIdentity,
-  saveSyncState,
-  type SyncFileEntry,
-  syncStateExists,
-  type SyncTargetIdentity,
-  type SyncTargetState,
-  toRelPath,
-} from './sync-state.js'
+import {hashBytes, hashFile, instanceHost, loadSyncState, recordEntriesForContents, resolveTarget, sandboxTargetIdentity, saveSyncState, type SyncFileEntry, syncStateExists, type SyncTargetIdentity, type SyncTargetState, toRelPath, withVersions} from './sync-state.js'
+import {auditPlanRequiredMessage} from './table-audit.js'
 
 // ── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -60,6 +49,11 @@ export interface PushFlags {
   force: boolean
   guids: boolean
   include?: string[]
+  /**
+   * Push without the conflict check (DEV-9027): send no `base` versions, and with a sync record push
+   * every changed file as before, including ones edited only on the server since the last pull.
+   */
+  overwrite?: boolean
   records: boolean
   refresh?: boolean
   sync: boolean
@@ -78,6 +72,11 @@ export interface PushTarget {
   buildPushUrl: (queryParams: URLSearchParams) => string
   /** CLI version string */
   cliVersion: string
+  /**
+   * Guidance for a refusal this target recognises, given the HTTP status and the server's payload.
+   * A preview or import refused that way stops with the message and this guidance appended.
+   */
+  explainRefusal?: (status: number, payload: unknown) => string | undefined
   /** Instance origin URL (e.g., "https://x123-abcd-1234.xano.io") */
   instanceOrigin: string
   /** Human-readable label for log messages (e.g., "sandbox environment", "workspace 40") */
@@ -117,6 +116,8 @@ export interface PushContext {
   inputDir: string
   /** Optional knowledge sync config. Only workspace push sets this. */
   knowledge?: KnowledgeConfig
+  /** Where progress and diagnostics go; defaults to the command's stdout. */
+  log?: (message: string) => void
   /** Optional sync-record target. Workspace and sandbox push set this when they want a record. */
   syncTarget?: PushSyncTarget
   verboseFetch: (url: string, options: RequestInit, verbose: boolean, authToken?: string) => Promise<Response>
@@ -129,7 +130,7 @@ export interface WritebackHttpResponse {
   text: () => Promise<string>
 }
 
-interface GuidMapEntry {
+export interface GuidMapEntry {
   api_group?: string
   canonical?: string
   guid: string
@@ -138,7 +139,7 @@ interface GuidMapEntry {
   verb?: string
 }
 
-interface DryRunSummary {
+export interface DryRunSummary {
   created: number
   deleted: number
   truncated: number
@@ -146,7 +147,7 @@ interface DryRunSummary {
   updated: number
 }
 
-interface DryRunOperation {
+export interface DryRunOperation {
   action: string
   details: string
   name: string
@@ -154,12 +155,34 @@ interface DryRunOperation {
   type: string
 }
 
-interface DryRunResult {
+export interface DryRunResult {
   operations: DryRunOperation[]
   /** True when the sandbox currently holds a different source workspace than the one being pushed. */
   source_workspace_mismatch?: boolean
   summary: Record<string, DryRunSummary>
   workspace_name?: string
+}
+
+/** What a push did, for the calling command to report. */
+export interface PushResult {
+  knowledge: {deleted: number; imported: number}
+  preview: DryRunResult | null
+  /** The multidoc import's response body; absent when no multidoc was imported. */
+  response?: Record<string, unknown>
+  /** The documents the multidoc import carried. */
+  sent: Array<{content: string; filePath: string}>
+  /** Why the push stopped before writing anything, when it did. */
+  stopped?: 'blocked' | 'cancelled' | 'dry-run' | 'no-changes'
+}
+
+/**
+ * A push that failed after its multidoc import landed. The import is not rolled back, so the error
+ * carries what it did for the calling command to report beside the failure.
+ */
+export class FailedAfterImportError extends Errors.CLIError {
+  constructor(message: string, readonly imported: PushResult) {
+    super(message)
+  }
 }
 
 /**
@@ -437,6 +460,46 @@ export function pathMatchesFilters(
   }
 
   return true
+}
+
+/** guid => the server's version now, or null when the instance cannot say (an older one, a failed read). */
+async function fetchCurrentVersions(
+  ctx: PushContext,
+  accessToken: string,
+  verbose: boolean,
+  verboseFetch: PushContext['verboseFetch'],
+): Promise<Map<string, string> | null> {
+  if (ctx.syncTarget?.kind !== 'workspace') return null
+  const origin = ctx.syncTarget.instanceOrigin.replace(/\/$/, '')
+  const url = `${origin}/api:meta/workspace/${ctx.syncTarget.workspace}/multidoc/versions?${new URLSearchParams({branch: ctx.branch}).toString()}`
+  try {
+    const response = await verboseFetch(url, {headers: {accept: 'application/json', Authorization: `Bearer ${accessToken}`}, method: 'GET'}, verbose, accessToken)
+    return response.ok ? versionsByGuid((await response.json()) as ObjectVersionsResponse) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Record the version a push answered for each file it sent (DEV-9027). Every sent file is set, to
+ * undefined when the push named no version for it, so it never keeps a version older than its push.
+ * A guid_map entry finds its file as the GUID writeback does, by document key.
+ */
+export function recordSentVersions(
+  sentVersions: Map<string, string | undefined>,
+  push: {documentFileMap: Map<string, string>; guidMap: GuidMapEntry[]; inputDir: string; sent: Array<{filePath: string}>; versions: unknown},
+): void {
+  const {documentFileMap, guidMap, inputDir, sent, versions} = push
+  for (const entry of sent) sentVersions.set(toRelPath(inputDir, entry.filePath), undefined)
+  if (!versions || typeof versions !== 'object') return
+  const byGuid = versions as Record<string, unknown>
+  for (const entry of guidMap) {
+    const version = entry.guid ? byGuid[entry.guid] : undefined
+    if (typeof version !== 'string') continue
+    const filePath = documentFileMap.get(buildDocumentKey(entry.type, entry.name, entry.verb, entry.api_group))
+    const relPath = filePath === undefined ? undefined : toRelPath(inputDir, filePath)
+    if (relPath !== undefined && sentVersions.has(relPath)) sentVersions.set(relPath, version)
+  }
 }
 
 function commitSyncRecordWithSandbox(
@@ -1079,9 +1142,12 @@ export async function executePush(
   ctx: PushContext,
   target: PushTarget,
   flags: PushFlags,
-): Promise<void> {
+): Promise<PushResult> {
   const {accessToken, command, inputDir, verboseFetch} = ctx
-  const log = command.log.bind(command)
+  const log = ctx.log ?? command.log.bind(command)
+  let dryRunPreview: DryRunResult | null = null
+  const stop = (stopped: NonNullable<PushResult['stopped']>): PushResult =>
+    ({knowledge: {deleted: 0, imported: 0}, preview: dryRunPreview, sent: [], stopped})
 
   if (flags.fast && flags.sync) {
     command.error('--fast cannot be used with --sync')
@@ -1171,7 +1237,7 @@ export async function executePush(
         const doFlatten = await confirm('Flatten these file(s) in place and continue the push?')
         if (!doFlatten) {
           log('Push cancelled. Run `xano flatten <file>` yourself, or re-run to be prompted again.')
-          return
+          return stop('cancelled')
         }
       } else {
         command.error(
@@ -1260,7 +1326,15 @@ export async function executePush(
   const pendingRecordEntries: Record<string, SyncFileEntry> = {}
   // Filled after writeback; the second persist() picks up the ids through recordEntriesFor.
   const writebackIds: Record<string, SyncFileEntry> = {}
-  const recordEntriesFor = (filePaths: string[]): Record<string, SyncFileEntry> => {
+  // DEV-9027: the server version each file now matches. A file the push sent takes the version the
+  // push answered (none when it answered none: an older instance, or a read that failed); every other
+  // file keeps the version it was recorded with, so a server-side change still reads as a conflict.
+  const sentVersions = new Map<string, string | undefined>()
+  const versionFor = (relPath: string): string | undefined =>
+    sentVersions.has(relPath) ? sentVersions.get(relPath) : loadedState?.files[relPath]?.version
+  const recordEntriesFor = (filePaths: string[]): Record<string, SyncFileEntry> =>
+    withVersions(recordEntriesWithoutVersions(filePaths), versionFor)
+  const recordEntriesWithoutVersions = (filePaths: string[]): Record<string, SyncFileEntry> => {
     const snapshots = filePaths.flatMap((filePath) => {
       const content = pushedBytes.get(filePath)
       return content === undefined ? [] : [{content, filePath}]
@@ -1284,11 +1358,16 @@ export async function executePush(
   // --fast: the record does not say whether its rows were imported.
   const alwaysSend = (content: string): boolean => flags.records && isTableWithRecords(content)
   const persistRecord = !flags['dry-run'] && Boolean(ctx.syncTarget) && (Boolean(flags.fast) || syncStateExists(inputDir))
+  const recordExists = Boolean(ctx.syncTarget) && syncStateExists(inputDir)
   const resolved =
-    flags.fast || flags.writeback || persistRecord
+    flags.fast || flags.writeback || persistRecord || recordExists
       ? await resolveSyncTarget(ctx, flags)
       : {isLiveBranch: !ctx.branch, liveBranch: ctx.branch, target: null}
   const resolvedTarget = resolved.target
+  if (recordExists && !resolvedTarget && ctx.syncTarget?.kind === 'workspace' && !flags.overwrite && !flags.fast) {
+    command.warn('Could not read this workspace\'s identity for .xano/sync_state.json, so this push is not checked for conflicts and sends every changed file')
+  }
+
   let loadedState: null | SyncTargetState = null
   if (resolvedTarget) {
     loadedState = loadSyncState(inputDir, resolvedTarget, (message) => command.warn(message))
@@ -1313,7 +1392,16 @@ export async function executePush(
     log(ux.colorize('dim', '--env: the sync record does not track environment variables; comparing every file with the dry-run'))
   }
 
-  if (flags.fast && !flags.env && ctx.syncTarget && !knowledgeOnly) {
+  // DEV-9027: with a sync record, a partial push to a workspace sends only the files edited since the
+  // last pull or push, as --fast does. A file edited only on the server since (a UI user's change) is
+  // left alone instead of being pushed back over that change. --overwrite and --sync push as before.
+  const recordBaseline =
+    !flags.fast && !flags.sync && !flags.overwrite && !flags.env && ctx.syncTarget?.kind === 'workspace' && Boolean(loadedState)
+  if (recordBaseline && !knowledgeOnly) {
+    log(ux.colorize('dim', 'Pushing the files edited since the last pull or push (.xano/sync_state.json); --overwrite pushes every changed file'))
+  }
+
+  if ((flags.fast || recordBaseline) && !flags.env && ctx.syncTarget && !knowledgeOnly) {
     const useExport = Boolean(flags.refresh) || !resolvedTarget || !loadedState
     if (useExport) {
       let exportReason = 'No sync record for this workspace/branch; comparing against the server export'
@@ -1393,7 +1481,7 @@ export async function executePush(
 
           log('')
           log('No changes to push.')
-          return
+          return stop('no-changes')
         }
 
         documentEntries = candidates
@@ -1447,7 +1535,7 @@ export async function executePush(
 
       if (documentEntries.length === 0 && knowledgeObjects.length === 0) {
         log('No local changes since last sync')
-        return
+        return stop('no-changes')
       }
 
       multidoc = documentEntries.map((entry) => entry.content).join('\n---\n')
@@ -1507,6 +1595,25 @@ export async function executePush(
     queryParams.set('protect_guids', protectGuidsParam)
   }
 
+  // DEV-9027: the server version each pushed file was last pulled or pushed at, so the server refuses
+  // the push when one of those objects changed there since. Only a workspace push has versions. The
+  // preview gets every compared document's base, when it fits. The push checks every file it sends
+  // that has a recorded version (`selectBase`, against the versions read right before it); a push
+  // whose moved objects do not fit one request is refused rather than sent unchecked.
+  const checksConflicts = !flags.overwrite && !knowledgeOnly && ctx.syncTarget?.kind === 'workspace' && Boolean(loadedState)
+  const baseBudget = Math.min(BASE_MAX_CHARS, 7000 - (queryParams.get('protect_guids')?.length ?? 0))
+  const baseFor = (entries: Array<{content: string; filePath: string}>): {base: string; checked: number} =>
+    checksConflicts
+      ? buildBase(entries.map((entry) => ({content: entry.content, relPath: toRelPath(inputDir, entry.filePath)})), loadedState?.files)
+      : {base: '', checked: 0}
+  const guidFiles = new Map<string, string>()
+  for (const entry of allDocumentEntries) {
+    const guid = guidOfContent(entry.content)
+    if (guid) guidFiles.set(guid, toRelPath(inputDir, entry.filePath))
+  }
+
+  const fileForGuid = (guid: string): string | undefined => guidFiles.get(guid)
+
   // ── Request headers ───────────────────────────────────────────────────
 
   const requestHeaders = {
@@ -1517,7 +1624,6 @@ export async function executePush(
 
   // ── Dry-run / Preview ─────────────────────────────────────────────────
 
-  let dryRunPreview: DryRunResult | null = null
   const dryRunUrl = knowledgeOnly ? null : target.buildDryRunUrl(queryParams)
 
   if (dryRunUrl && (flags['dry-run'] || !flags.force)) {
@@ -1525,6 +1631,13 @@ export async function executePush(
     // Always request delete info in dry-run to show remote-only items
     // and to know what exists on the server for reference checking
     dryRunParams.set('delete', 'true')
+    const previewBase = baseFor(documentEntries)
+    if (previewBase.base && previewBase.base.length <= baseBudget) {
+      dryRunParams.set('base', previewBase.base)
+    } else if (previewBase.base) {
+      log(ux.colorize('dim', `The preview does not check ${previewBase.checked} objects for conflicts (their versions do not fit one request); the push checks the ones changed on the server`))
+    }
+
     const fullDryRunUrl = target.buildDryRunUrl(dryRunParams)!
 
     try {
@@ -1651,7 +1764,7 @@ export async function executePush(
             log(ux.colorize('red', `Push blocked: ${criticalOps.length} critical error(s) found.`))
 
             if (!flags.force) {
-              return
+              return stop('blocked')
             }
 
             log(ux.colorize('yellow', 'Proceeding anyway due to --force flag.'))
@@ -1702,11 +1815,11 @@ export async function executePush(
               )
             }
 
-            return
+            return stop('no-changes')
           }
 
           if (flags['dry-run']) {
-            return
+            return stop('dry-run')
           }
 
           // Warn when the sandbox currently holds a different source workspace than the one being
@@ -1735,7 +1848,7 @@ export async function executePush(
               const proceed = await confirm('Continue with push anyway?')
               if (!proceed) {
                 log('Push cancelled. Run `xano sandbox reset` then retry.')
-                return
+                return stop('cancelled')
               }
 
               mismatchConfirmed = true
@@ -1763,7 +1876,7 @@ export async function executePush(
               const confirmed = await confirm(message)
               if (!confirmed) {
                 log('Push cancelled.')
-                return
+                return stop('cancelled')
               }
             } else {
               command.error('Non-interactive environment detected. Use --force to skip confirmation.')
@@ -1777,14 +1890,15 @@ export async function executePush(
           await confirmOrAbort(command, log)
         }
       } else {
-        await handleDryRunError(dryRunResponse, command, flags, target)
+        await handleDryRunError(dryRunResponse, command, target, {fileForGuid, log, verbose: flags.verbose})
         // If we get here, the user confirmed to proceed without preview
       }
     } catch (error) {
       // Ctrl+C or SIGINT
+      if (error instanceof PushPolicyGateError) throw error
       if ((error as Error).name === 'AbortError' || (error as NodeJS.ErrnoException).code === 'ERR_USE_AFTER_CLOSE') {
         log('\nPush cancelled.')
-        return
+        return stop('cancelled')
       }
 
       // Re-throw oclif errors
@@ -1833,18 +1947,18 @@ export async function executePush(
     if (!hasChanges) {
       log('')
       log('No changes to push.')
-      return
+      return stop('no-changes')
     }
 
     if (flags['dry-run']) {
-      return
+      return stop('dry-run')
     }
 
     if (process.stdin.isTTY) {
       const confirmed = await confirm('Proceed with push?')
       if (!confirmed) {
         log('Push cancelled.')
-        return
+        return stop('cancelled')
       }
     } else {
       command.error('Non-interactive environment detected. Use --force to skip confirmation.')
@@ -1863,11 +1977,11 @@ export async function executePush(
 
   // ── Partial push: filter to changed documents only ────────────────────
 
-  let pushedEntries = documentEntries
+  let sent = documentEntries
   if (!knowledgeOnly && isPartial && dryRunPreview) {
-    pushedEntries = filterChangedEntries(documentEntries, dryRunPreview.operations, flags.records)
+    sent = filterChangedEntries(documentEntries, dryRunPreview.operations, flags.records)
 
-    if (pushedEntries.length === 0 && knowledgeObjects.length === 0) {
+    if (sent.length === 0 && knowledgeObjects.length === 0) {
       log('No changes to push.')
       if (persistRecord) {
         commitSyncRecordWithSandbox(
@@ -1880,17 +1994,17 @@ export async function executePush(
         )
       }
 
-      return
+      return stop('no-changes')
     }
 
-    multidoc = pushedEntries.length > 0 ? pushedEntries.map((d) => d.content).join('\n---\n') : ''
+    multidoc = sent.map((d) => d.content).join('\n---\n')
   }
 
   const persist = (): void => {
     if (!persistRecord || !ctx.syncTarget) return
     const paths = [
       ...recordSourceEntries.map((entry) => entry.filePath),
-      ...pushedEntries.map((entry) => entry.filePath),
+      ...sent.map((entry) => entry.filePath),
     ]
     commitSyncRecordWithSandbox(
       ctx,
@@ -1913,8 +2027,25 @@ export async function executePush(
 
   const startTime = Date.now()
   let pushedDocCount = 0
+  let pushResponse: Record<string, unknown> | undefined
 
   if (!knowledgeOnly && multidoc) {
+    if (checksConflicts) {
+      const base = selectBase({
+        budget: baseBudget,
+        current: await fetchCurrentVersions(ctx, accessToken, flags.verbose, verboseFetch),
+        entries: sent.map((entry) => ({content: entry.content, relPath: toRelPath(inputDir, entry.filePath)})),
+        recorded: loadedState?.files,
+      })
+      if (!base.fits) {
+        command.error(
+          `Push refused before sending: ${base.moved} of the objects it sends may have changed on the server since this directory last pulled or pushed them, and their versions do not fit one request, so the push cannot be checked for conflicts. Push fewer files at a time (-i), pull first (save your edits), or push with --overwrite.`,
+        )
+      }
+
+      if (base.base) queryParams.set('base', base.base)
+    }
+
     const apiUrl = target.buildPushUrl(queryParams)
 
     try {
@@ -1930,19 +2061,25 @@ export async function executePush(
       )
 
       if (!response.ok) {
-        handlePushError(response, await response.text(), documentEntries, inputDir, command)
+        const errorText = await response.text()
+        refuseIfExplained(command, target, response.status, errorText, fileForGuid)
+        handlePushError(response, errorText, documentEntries, inputDir, command)
       }
 
       // Parse response for GUID map
       const responseText = await response.text()
       let guidMap: GuidMapEntry[] = []
+      pushResponse = {}
 
       if (responseText && responseText !== 'null') {
         try {
           const responseJson = JSON.parse(responseText)
+          if (responseJson && typeof responseJson === 'object') pushResponse = responseJson
           if (responseJson?.guid_map && Array.isArray(responseJson.guid_map)) {
             guidMap = responseJson.guid_map
           }
+
+          recordSentVersions(sentVersions, {documentFileMap, guidMap, inputDir, sent, versions: responseJson?.versions})
         } catch {
           if (flags.verbose) {
             log('Server response is not JSON; skipping GUID sync')
@@ -1965,7 +2102,7 @@ export async function executePush(
         let updatedCount = 0
         let canonicalCount = 0
         for (const entry of guidMap) {
-          if (!entry.guid) continue
+          if (!entry.guid || entry.type === 'policy') continue
 
           const key = buildDocumentKey(entry.type, entry.name, entry.verb, entry.api_group)
           let filePath = documentFileMap.get(key)
@@ -2017,6 +2154,7 @@ export async function executePush(
 
       pushedDocCount = multidoc.split('\n---\n').length
     } catch (error) {
+      if (error instanceof PushPolicyGateError) throw error
       if (error instanceof Error && 'oclif' in error) throw error
       const elapsedMs = Date.now() - startTime
       command.error(`Failed to push multidoc: ${describeNetworkError(error, apiUrl, elapsedMs)}`)
@@ -2037,8 +2175,9 @@ export async function executePush(
       includeRecords: flags.records,
       inputDir,
       isLiveBranch: resolved.isLiveBranch,
+      log,
       pushedBytes,
-      pushedEntries,
+      pushedEntries: sent,
       resolvedTarget,
       syncState: loadedState,
       target,
@@ -2059,6 +2198,12 @@ export async function executePush(
 
   let knowledgeImported = 0
   let knowledgeDeleted = 0
+  const pushed = (): PushResult => ({
+    knowledge: {deleted: knowledgeDeleted, imported: knowledgeImported},
+    preview: dryRunPreview,
+    response: pushResponse,
+    sent: pushResponse ? sent : [],
+  })
 
   if (ctx.knowledge && (knowledgeObjects.length > 0 || shouldDelete)) {
     const listUrl = ctx.knowledge.listUrl()
@@ -2094,7 +2239,9 @@ export async function executePush(
     } catch (error) {
       if (error instanceof Error && 'oclif' in error) throw error
       const elapsedMs = Date.now() - startTime
-      command.error(`Failed to push knowledge: ${describeNetworkError(error, listUrl, elapsedMs)}`)
+      const message = `Failed to push knowledge: ${describeNetworkError(error, listUrl, elapsedMs)}`
+      if (pushResponse) throw new FailedAfterImportError(message, pushed())
+      command.error(message)
     }
   }
 
@@ -2110,6 +2257,7 @@ export async function executePush(
   persist()
 
   log(`Pushed ${parts.join(' + ')} to ${target.label} from ${relative(process.cwd(), inputDir) || inputDir} in ${elapsed}s`)
+  return pushed()
 }
 
 export interface WritebackResult {
@@ -2128,6 +2276,8 @@ export async function writeBackFormattedDocuments(args: {
   includeRecords: boolean
   inputDir?: string
   isLiveBranch?: boolean
+  /** Where progress goes; defaults to the command's stdout. */
+  log?: (message: string) => void
   /**
    * The bytes each file held when it was pushed (after GUID sync). A file whose disk content
    * no longer matches was edited during the push, so writeback leaves it alone.
@@ -2167,7 +2317,7 @@ export async function writeBackFormattedDocuments(args: {
     writebackDiff,
     writebackObjectLimit,
   } = args
-  const log = command.log.bind(command)
+  const log = args.log ?? command.log.bind(command)
   const elapsedLabel = () => ` (${((Date.now() - started) / 1000).toFixed(1)}s)`
   const ids: Record<string, SyncFileEntry> = {}
   const written: WritebackResult['written'] = []
@@ -2466,17 +2616,53 @@ function formatFailureDuration(elapsedMs?: number): string {
     : ` (failed after ${human})`
 }
 
+/** Stop with the target's own guidance when it recognises this refusal. */
+function refuseIfExplained(
+  command: Command,
+  target: PushTarget,
+  status: number,
+  body: string,
+  fileForGuid?: (guid: string) => string | undefined,
+): void {
+  let message = body
+  let payload: unknown
+  try {
+    const parsed = JSON.parse(body)
+    if (typeof parsed?.message === 'string') message = parsed.message
+    payload = parsed?.payload
+  } catch {
+    // Not JSON
+  }
+
+  const refusal = payload as Record<string, unknown> | undefined
+  const conflict = pushConflictMessage(payload, fileForGuid)
+  if (conflict) command.error(conflict)
+  if (status === 403 && refusal?.code === 'policy_gate') throw new PushPolicyGateError(refusal, message === body ? undefined : message)
+  // The plan's policy cap: the platform's message names the plan, its cap and the remedy, and the
+  // push itself would be refused the same way, so the preview stops here rather than skipping.
+  if (status === 403 && refusal?.code === 'policy_plan_limit') command.error(`Push refused (${status}): ${message}`)
+  // A table whose audit block turns auditing on, on a plan without Content Record Audit: the push
+  // would be refused the same way, so the preview stops here too.
+  const auditPlan = auditPlanRequiredMessage({payload})
+  if (auditPlan) command.error(`Push refused (${status}): ${auditPlan}`)
+  if (refusal?.code === 'policy_gate_transaction_required') {
+    command.error('Push refused: the live branch policy gate requires a transaction. Remove --no-transaction and retry. Nothing was imported.')
+  }
+
+  const guidance = target.explainRefusal?.(status, payload)
+  if (guidance) command.error(`Push refused (${status}): ${message}${guidance}`)
+}
+
 async function handleDryRunError(
   response: Response,
   command: Command,
-  flags: PushFlags,
   target: PushTarget,
+  {fileForGuid, log, verbose}: {fileForGuid?: (guid: string) => string | undefined; log: (msg: string) => void; verbose: boolean},
 ): Promise<void> {
-  const log = command.log.bind(command)
+  const errorText = await response.text()
+  refuseIfExplained(command, target, response.status, errorText, fileForGuid)
 
   if (response.status === 404) {
-    const errorText = await response.text()
-
     try {
       const errorJson = JSON.parse(errorText)
       if (errorJson.message) {
@@ -2494,8 +2680,6 @@ async function handleDryRunError(
     log(ux.colorize('dim', 'Push preview not yet available on this instance.'))
     log('')
   } else {
-    const errorText = await response.text()
-
     // Check if push is disabled
     try {
       const errorJson = JSON.parse(errorText)
@@ -2545,8 +2729,16 @@ async function handleDryRunError(
       // Not JSON, fall through
     }
 
-    command.warn(`Push preview failed (${response.status}). Skipping preview.`)
-    if (flags.verbose) {
+    let reason = ''
+    try {
+      const errorJson = JSON.parse(errorText)
+      if (typeof errorJson?.message === 'string' && errorJson.message.trim()) reason = `: ${errorJson.message.trim().replace(/\.$/, '')}`
+    } catch {
+      // Not JSON
+    }
+
+    command.warn(`Push preview failed (${response.status})${reason}. Skipping preview.`)
+    if (verbose) {
       log(ux.colorize('dim', errorText))
     }
   }

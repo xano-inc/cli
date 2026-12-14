@@ -9,19 +9,28 @@ import {
   buildChannelServerResolver,
   type ParsedDocument,
   parseDocument,
+  policyBaseName,
   resolveDocumentPath,
 } from '../../../utils/document-parser.js'
 import {fetchKnowledge, writeKnowledge} from '../../../utils/knowledge-sync.js'
-import {recordEntriesForPaths, resolveTarget, saveSyncState, syncStateExists} from '../../../utils/sync-state.js'
+import {guidOfContent, type ObjectVersionsResponse, versionsByGuid} from '../../../utils/object-versions.js'
+import {type PolicyListing, policyListing} from '../../../utils/policy/request.js'
+import {recordEntriesForPaths, resolveTarget, saveSyncState, syncStateExists, toRelPath, withVersions} from '../../../utils/sync-state.js'
 
 /**
- * Whether pull should write `.xano/sync_state.json`: only when asked to, or to keep an existing
- * record current. A `--draft` pull never writes it, because `--fast` compares against published
- * versions and recording draft bodies as synced would stop those drafts from being pushed.
+ * Whether pull should write `.xano/sync_state.json`. A workspace pull writes it by default (DEV-9027:
+ * the record carries the versions a push is checked for conflicts against); `--no-sync-state` skips
+ * it, unless a record already exists, which is kept current. A `--draft` pull never writes it,
+ * because `--fast` compares against published versions and recording draft bodies as synced would
+ * stop those drafts from being pushed; it says so only when `--sync-state` was asked for, and an
+ * existing record is left as it is.
+ *
+ * `flag` is the flag as given: undefined when it was not passed.
  */
-export function syncStateAction(flag: boolean, dir: string, draft: boolean): 'draft' | 'skip' | 'write' {
-  if (!flag && !syncStateExists(dir)) return 'skip'
-  return draft ? 'draft' : 'write'
+export function syncStateAction(flag: boolean | undefined, dir: string, draft: boolean): 'draft' | 'skip' | 'write' {
+  if (flag === false && !syncStateExists(dir)) return 'skip'
+  if (draft) return flag === true ? 'draft' : 'skip'
+  return 'write'
 }
 
 export default class Pull extends BaseCommand {
@@ -41,15 +50,15 @@ Pulled 58 documents
 `,
     `$ xano workspace pull --draft`,
     `$ xano workspace pull -b dev`,
-    `$ xano workspace pull --sync-state
-Write .xano/sync_state.json after pulling; later pulls keep it current while it exists
+    `$ xano workspace pull --no-sync-state
+Pull without writing .xano/sync_state.json (pushes from this directory are then not checked for conflicts)
 `,
   ]
   static override flags = {
     ...BaseCommand.baseFlags,
     branch: Flags.string({
       char: 'b',
-      description: 'Branch name (optional if set in profile, defaults to live)',
+      description: "Branch name (defaults to profile branch or live; -b '' selects live)",
       required: false,
     }),
     directory: Flags.string({
@@ -74,9 +83,9 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
       required: false,
     }),
     'sync-state': Flags.boolean({
-      default: false,
+      allowNo: true,
       description:
-        'Write .xano/sync_state.json after a successful pull. Needed only the first time; later pulls keep the record current while it exists.',
+        'Write .xano/sync_state.json after a successful pull (the default). It records what was pulled, so the next push sends only the files edited since and is refused for an object changed on the server since. --no-sync-state skips it for a directory that has no record yet.',
       required: false,
     }),
     workspace: Flags.string({
@@ -105,8 +114,8 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
       )
     }
 
-    // Determine branch from flag or profile
-    const branch = flags.branch || profile.branch || ''
+    // Determine branch from flag or profile; `-b ''` selects live whatever the profile's branch, as in push.
+    const branch = flags.branch ?? profile.branch ?? ''
 
     // Build query parameters
     const queryParams = new URLSearchParams({
@@ -118,6 +127,15 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
 
     // Construct the API URL
     const apiUrl = `${profile.instance_origin}/api:meta/workspace/${workspaceId}/multidoc?${queryParams.toString()}`
+
+    // DEV-9027: the server's version of each object, recorded so the next push can be refused when
+    // an object changed on the server since. Read BEFORE the export: an object that changes in
+    // between then reads as a conflict, never as a lost update.
+    const outputDirForRecord = path.resolve(flags.directory)
+    const versions =
+      syncStateAction(flags['sync-state'], outputDirForRecord, flags.draft) === 'write'
+        ? await this.fetchVersions(profile, workspaceId, branch, flags.verbose)
+        : null
 
     // Fetch multidoc from the API
     let responseText: string
@@ -168,13 +186,17 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
       }
     }
 
+    // Resolve the output directory
+    const outputDir = path.resolve(flags.directory)
+    const clashing = await this.policyClashes(documents, outputDir, () => policyListing(
+      {logToStderr: (message) => this.logToStderr(message), verboseFetch: (...args) => this.verboseFetch(...args)},
+      {branch, profile, verbose: flags.verbose, workspace: workspaceId},
+    ))
+
     if (documents.length === 0) {
       this.log('No documents found in response')
       return
     }
-
-    // Resolve the output directory
-    const outputDir = path.resolve(flags.directory)
 
     // Create the output directory if it doesn't exist
     fs.mkdirSync(outputDir, {recursive: true})
@@ -192,7 +214,7 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
 
     let writtenCount = 0
     const writtenPaths: string[] = []
-    for (const doc of documents) {
+    for (const doc of documents.filter((document) => !clashing.has(document))) {
       const {baseName, typeDir} = resolveDocumentPath(doc, outputDir, {
         getApiGroupFolder,
         getChannelServer,
@@ -240,6 +262,12 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
     const parts: string[] = [`${writtenCount} documents`]
     if (knowledgeCount > 0) parts.push(`${knowledgeCount} knowledge file${knowledgeCount === 1 ? '' : 's'}`)
     this.log(`Pulled ${parts.join(' + ')} to ${flags.directory}`)
+    // Policy files state the rules; the skill the instance generates tells an agent how to follow them.
+    // Only a pull that carried policy files says so: an instance with the Policies feature off exports
+    // none, and its skill route answers 403.
+    if (documents.some((doc) => doc.type === 'policy')) {
+      this.log('Run `xano skills pull` to install the policies skill for your coding agent.')
+    }
 
     const syncState = syncStateAction(flags['sync-state'], outputDir, flags.draft)
     if (syncState === 'skip') {
@@ -282,11 +310,116 @@ Write .xano/sync_state.json after pulling; later pulls keep it current while it 
         return
       }
 
-      const entries = recordEntriesForPaths(outputDir, writtenPaths)
+      const guids = new Map<string, string>()
+      for (const filePath of writtenPaths) {
+        const guid = guidOfContent(fs.readFileSync(filePath, 'utf8'))
+        if (guid) guids.set(toRelPath(outputDir, filePath), guid)
+      }
+
+      const entries = withVersions(recordEntriesForPaths(outputDir, writtenPaths), (relPath) => {
+        const guid = guids.get(relPath)
+        return guid === undefined ? undefined : versions?.get(guid)
+      })
 
       saveSyncState(outputDir, target, entries, {replace: true})
     } catch (error) {
       this.warn(`Skipped writing .xano/sync_state.json: ${(error as Error).message}`)
     }
+  }
+
+  /**
+   * guid => version of every object the pull can read, or null when the instance predates
+   * `multidoc/versions` or the read failed: the record is then written without versions, and the
+   * next push is not checked for conflicts.
+   */
+  private async fetchVersions(
+    profile: {access_token: string; instance_origin: string},
+    workspaceId: string,
+    branch: string,
+    verbose: boolean,
+  ): Promise<Map<string, string> | null> {
+    const url = `${profile.instance_origin}/api:meta/workspace/${workspaceId}/multidoc/versions?${new URLSearchParams({branch}).toString()}`
+    try {
+      const response = await this.verboseFetch(
+        url,
+        {headers: {accept: 'application/json', Authorization: `Bearer ${profile.access_token}`}, method: 'GET'},
+        verbose,
+        profile.access_token,
+      )
+      if (!response.ok) {
+        if (response.status !== 404) this.warn(`Could not read object versions (HTTP ${response.status}); the next push will not be checked for conflicts`)
+        return null
+      }
+
+      return versionsByGuid((await response.json()) as ObjectVersionsResponse)
+    } catch (error) {
+      this.warn(`Could not read object versions (${(error as Error).message}); the next push will not be checked for conflicts`)
+      return null
+    }
+  }
+
+  /**
+   * Policy keys are unique on the server without regard to case, but an older export or a local file
+   * can still differ only in case, and file names are not case-sensitive on every checkout. The
+   * policies whose file name differs only in case from another exported policy, or from a local file
+   * it would overwrite, are left out with a warning; everything else is written. Local policy files
+   * absent from the export are kept. They are reported as stale only when this credential reads the
+   * branch's policies, because an export leaves out the policies its credential cannot read, and
+   * every policy while the Policies feature is off.
+   */
+  private async policyClashes(
+    documents: ParsedDocument[],
+    outputDir: string,
+    readsPolicies: () => Promise<PolicyListing>,
+  ): Promise<Set<ParsedDocument>> {
+    const exported = new Map<string, string[]>()
+    for (const doc of documents.filter(doc => doc.type === 'policy')) {
+      const filename = `${policyBaseName(doc.name)}.xs`
+      exported.set(filename.toLowerCase(), [...(exported.get(filename.toLowerCase()) ?? []), filename])
+    }
+
+    const clashes = new Map<string, string>()
+    for (const [normalized, names] of exported) {
+      if (names.length > 1) clashes.set(normalized, names.map(name => `policies/${name}`).join(' and '))
+    }
+
+    const policyDir = path.join(outputDir, 'policies')
+    const localFiles = fs.existsSync(policyDir)
+      ? fs.readdirSync(policyDir, {withFileTypes: true})
+        .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.xs'))
+        .map(entry => entry.name)
+        .sort()
+      : []
+    const stale: string[] = []
+    for (const filename of localFiles) {
+      const names = exported.get(filename.toLowerCase())
+      if (!names) stale.push(`policies/${filename}`)
+      else if (!names.includes(filename) && !clashes.has(filename.toLowerCase())) {
+        clashes.set(filename.toLowerCase(), `policies/${names[0]} (local policies/${filename})`)
+      }
+    }
+
+    if (clashes.size > 0) {
+      this.warn(
+        `Policy files that differ only in case are left out of this pull; everything else is written:\n  ${[...clashes.values()].join('\n  ')}\n` +
+          'Rename one of the policies, or move the local file aside, then pull again.',
+      )
+    }
+
+    if (stale.length > 0) {
+      // An export that carries a policy was made by a credential that reads them.
+      const listing = exported.size > 0 ? 'listed' : await readsPolicies()
+      if (listing === 'listed') {
+        this.warn(
+          `Stale local policy files are absent from this export and were kept:\n  ${stale.join('\n  ')}\nReview them before pushing; a push can publish these policies again.`,
+        )
+      } else if (listing === 'feature_off') {
+        this.log('Local policy files were kept: Policies are not enabled on this instance, so the export carries none.')
+      } else {
+        this.log(`Local policy files were kept: this credential cannot list this workspace's policies, and the export carries none.`)
+      }
+    }
+
+    return new Set(documents.filter(doc => doc.type === 'policy' && clashes.has(`${doc.name}.xs`.toLowerCase())))
   }
 }

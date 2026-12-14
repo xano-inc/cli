@@ -3,9 +3,9 @@ import * as yaml from 'js-yaml'
 import * as fs from 'node:fs'
 import path from 'node:path'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
-export default class SandboxEnvSetAll extends BaseCommand {
+export default class SandboxEnvSetAll extends SandboxCommand {
   static description =
     '[CRITICAL] STOP and confirm with the user; this replaces all environment variables with the imported file. Sets all environment variables for a sandbox environment from a YAML file.'
   static examples = [
@@ -16,7 +16,7 @@ Reads from env_<tenant>.yaml
     `$ xano sandbox env set_all -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     clean: Flags.boolean({
       default: false,
       description: 'Remove the source file after successful upload',

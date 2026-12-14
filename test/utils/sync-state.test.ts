@@ -219,11 +219,12 @@ describe('sync-state', () => {
   })
 
   describe('saveSyncState', () => {
-    it('creates .xano/ and writes only sync_state.json', () => {
+    it('creates .xano/ and writes only sync_state.json and its git ignore (DEV-9027)', () => {
       saveSyncState(dir, target, {
         'function/foo.xs': {key: 'function:foo', sha256: hashBytes('a')},
       })
-      expect(fs.readdirSync(join(dir, SYNC_STATE_DIR))).to.deep.equal(['sync_state.json'])
+      expect(fs.readdirSync(join(dir, SYNC_STATE_DIR)).sort()).to.deep.equal(['.gitignore', 'sync_state.json'])
+      expect(fs.readFileSync(join(dir, SYNC_STATE_DIR, '.gitignore'), 'utf8')).to.equal('*\n')
     })
 
     it('re-reads and merges so a deleted file comes back holding only this run', () => {

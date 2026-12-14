@@ -1,6 +1,6 @@
 import {Args, Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
 interface RunResult {
   message?: string
@@ -8,7 +8,7 @@ interface RunResult {
   timing?: number
 }
 
-export default class SandboxWorkflowTestRun extends BaseCommand {
+export default class SandboxWorkflowTestRun extends SandboxCommand {
   static override args = {
     workflow_test_id: Args.integer({
       description: 'ID of the workflow test to run',
@@ -24,7 +24,7 @@ Result: PASS (0.25s)
     `$ xano sandbox workflow-test run 42 -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     output: Flags.string({
       char: 'o',
       default: 'summary',

@@ -1,6 +1,6 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 import {buildPagingJson, buildPagingParams, formatPagingFooter, normalizeListResponse, pagingFlags} from '../../../../utils/paging.js'
 
 interface UnitTest {
@@ -14,7 +14,7 @@ interface UnitTest {
   obj_type: string
 }
 
-export default class SandboxUnitTestList extends BaseCommand {
+export default class SandboxUnitTestList extends SandboxCommand {
   static description = 'List all unit tests for a sandbox environment'
   static examples = [
     `$ xano sandbox unit-test list
@@ -24,7 +24,7 @@ Unit tests:
     `$ xano sandbox unit-test list -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     branch: Flags.string({
       char: 'b',
       description: 'Filter by branch name',

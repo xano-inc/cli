@@ -3,9 +3,9 @@ import * as yaml from 'js-yaml'
 import * as fs from 'node:fs'
 import path from 'node:path'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
-export default class SandboxEnvGetAll extends BaseCommand {
+export default class SandboxEnvGetAll extends SandboxCommand {
   static description = 'Get all environment variables for a sandbox environment and save to a YAML file'
   static examples = [
     `$ xano sandbox env get_all
@@ -16,7 +16,7 @@ Environment variables saved to env_<tenant>.yaml
     `$ xano sandbox env get_all -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     file: Flags.string({
       char: 'f',
       description: 'Output file path (default: env_<sandbox_name>.yaml)',
