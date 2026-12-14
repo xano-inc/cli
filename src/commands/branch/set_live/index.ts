@@ -1,6 +1,15 @@
 import {Args, Flags} from '@oclif/core'
 
 import BaseCommand from '../../../base-command.js'
+import {
+  BLANK_POLICY_OVERRIDE,
+  blankPolicyOverride,
+  gateOverrideHint,
+  gateRefusal,
+  type GateRefused,
+  liveGateLines,
+  quoted,
+} from '../../../utils/policy/gate.js'
 
 interface Branch {
   backup: boolean
@@ -50,15 +59,25 @@ static override flags = {
       options: ['summary', 'json'],
       required: false,
     }),
+    'policy-override': Flags.string({description: 'Set the branch live past a blocking set-live policy gate with an audited reason (requires workspace:policy update)', hidden: true}),
     workspace: Flags.integer({
       char: 'w',
       description: 'Workspace ID (uses profile workspace if not provided)',
       required: false,
     }),
   }
+  /** Set once the set-live policy gate refuses, the one failure that exits 2. */
+  private refusedByPolicyGate = false
+
+  /** Exit 2 is the set-live gate's refusal; every other failure, flag errors included, exits 1. */
+  protected override async catch(error: Error & {oclif?: {exit?: number}}): Promise<void> {
+    if (this.refusedByPolicyGate) return super.catch(error)
+    return this.catchAsOperational(error)
+  }
 
   async run(): Promise<void> {
     const {args, flags} = await this.parse(BranchSetLive)
+    if (blankPolicyOverride(flags['policy-override'])) this.error(BLANK_POLICY_OVERRIDE)
 
     const {profile} = this.resolveProfile(flags)
 
@@ -87,14 +106,19 @@ static override flags = {
     // Construct the API URL
     const apiUrl = `${profile.instance_origin}/api:meta/workspace/${workspaceId}/branch/${encodeURIComponent(branchLabel)}/live`
 
+    // A reason from someone with workspace:policy update sets the branch live past a blocking gate.
+    const overrideReason = flags['policy-override']?.trim()
+
     // Set branch as live via the API
     try {
       const response = await this.verboseFetch(
         apiUrl,
         {
+          ...(overrideReason ? {body: JSON.stringify({override_reason: overrideReason})} : {}),
           headers: {
             'accept': 'application/json',
             'Authorization': `Bearer ${profile.access_token}`,
+            ...(overrideReason ? {'Content-Type': 'application/json'} : {}),
           },
           method: 'POST',
         },
@@ -103,6 +127,8 @@ static override flags = {
       )
 
       if (!response.ok) {
+        const refused = await gateRefusal(response)
+        if (refused) this.refuseSetLive(refused, flags, branchLabel)
         const errorText = await response.text()
         this.error(
           `API request failed with status ${response.status}: ${response.statusText}\n${errorText}`,
@@ -118,6 +144,7 @@ static override flags = {
         this.log(`Branch '${branch.label}' is now live`)
       }
     } catch (error) {
+      if (this.refusedByPolicyGate) throw error
       if (error instanceof Error) {
         this.error(`Failed to set branch as live: ${error.message}`)
       } else {
@@ -140,5 +167,22 @@ static override flags = {
         resolve(answer.toLowerCase() === 'y' || answer.toLowerCase() === 'yes')
       })
     })
+  }
+
+  /**
+   * The set-live gate refused: the verdict on stdout (under `-o json`, `{set_live: false, message,
+   * policy_gate}`), then the platform's message and how to proceed, exiting 2.
+   */
+  private refuseSetLive(refused: GateRefused, flags: {output: string; workspace?: number}, branchLabel: string): never {
+    if (flags.output === 'json') {
+      this.log(JSON.stringify({message: refused.message, policy_gate: refused.answer, set_live: false}, null, 2))
+    } else {
+      for (const line of liveGateLines(refused.answer, 'branch')) this.log(line)
+    }
+
+    const workspace = flags.workspace ? ` -w ${flags.workspace}` : ''
+    const hint = gateOverrideHint(refused.answer, `xano branch set_live ${quoted(branchLabel)}${workspace} --policy-override "<why>"`)
+    this.refusedByPolicyGate = true
+    this.error(`${refused.message}${hint}`, {exit: 2})
   }
 }

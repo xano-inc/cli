@@ -1,10 +1,11 @@
 import {Flags} from '@oclif/core'
 import {dirname} from 'node:path'
 
-import BaseCommand from '../../../base-command.js'
+import SandboxCommand from '../../../sandbox-command.js'
 import {invalidateSandboxMarkerForOrigin} from '../../../utils/sandbox-marker.js'
 
-export default class SandboxDelete extends BaseCommand {
+export default class SandboxDelete extends SandboxCommand {
+  static override deprecationOptions = {to: 'ephemeral delete'}
   static description =
     '[CRITICAL] NEVER run without explicit user confirmation; this destroys all sandbox data. Deletes your sandbox environment completely (debugging only — it will be re-created on next access).'
   static examples = [
@@ -15,7 +16,7 @@ Sandbox environment deleted.
     `$ xano sandbox delete --force`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     force: Flags.boolean({
       char: 'f',
       default: false,

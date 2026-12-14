@@ -1,8 +1,8 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
-export default class SandboxEnvDelete extends BaseCommand {
+export default class SandboxEnvDelete extends SandboxCommand {
   static description = 'Delete an environment variable from a sandbox environment'
   static examples = [
     `$ xano sandbox env delete --name DATABASE_URL
@@ -13,7 +13,7 @@ Environment variable 'DATABASE_URL' deleted
     `$ xano sandbox env delete --name DATABASE_URL -f -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     force: Flags.boolean({
       char: 'f',
       default: false,

@@ -1,9 +1,9 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 import {formatPagingFooter} from '../../../../utils/paging.js'
 
-export default class SandboxEnvList extends BaseCommand {
+export default class SandboxEnvList extends SandboxCommand {
   static description = 'List environment variable keys for a sandbox environment'
   static examples = [
     `$ xano sandbox env list
@@ -14,7 +14,7 @@ Environment variables for sandbox environment:
     `$ xano sandbox env list -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     output: Flags.string({
       char: 'o',
       default: 'summary',

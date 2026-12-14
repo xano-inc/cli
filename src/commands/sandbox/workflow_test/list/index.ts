@@ -1,6 +1,6 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 import {buildPagingJson, buildPagingParams, formatPagingFooter, normalizeListResponse, pagingFlags} from '../../../../utils/paging.js'
 
 interface WorkflowTest {
@@ -9,7 +9,7 @@ interface WorkflowTest {
   name: string
 }
 
-export default class SandboxWorkflowTestList extends BaseCommand {
+export default class SandboxWorkflowTestList extends SandboxCommand {
   static description = 'List workflow tests for a sandbox environment'
   static examples = [
     `$ xano sandbox workflow-test list
@@ -19,7 +19,7 @@ Workflow tests:
     `$ xano sandbox workflow-test list -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     branch: Flags.string({
       char: 'b',
       description: 'Filter by branch name',

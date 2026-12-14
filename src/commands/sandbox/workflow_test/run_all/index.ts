@@ -1,6 +1,6 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 import {createOrderedEmitter, mapWithConcurrency} from '../../../../utils/concurrency.js'
 import {collectAllPages, INTERNAL_PAGE_SIZE, normalizeListResponse} from '../../../../utils/paging.js'
 
@@ -22,7 +22,7 @@ interface TestResult {
   timing?: number
 }
 
-export default class SandboxWorkflowTestRunAll extends BaseCommand {
+export default class SandboxWorkflowTestRunAll extends SandboxCommand {
   static description = 'Run all workflow tests for a sandbox environment'
   static examples = [
     `$ xano sandbox workflow-test run-all
@@ -37,7 +37,7 @@ Results: 2 passed, 1 failed
     `$ xano sandbox workflow-test run-all -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     branch: Flags.string({
       char: 'b',
       description: 'Filter by branch name',

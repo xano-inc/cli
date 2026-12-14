@@ -1,8 +1,8 @@
 import {Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
-export default class SandboxEnvSet extends BaseCommand {
+export default class SandboxEnvSet extends SandboxCommand {
   static description = 'Set (create or update) an environment variable for a sandbox environment'
   static examples = [
     `$ xano sandbox env set --name DATABASE_URL --value postgres://localhost:5432/mydb
@@ -11,7 +11,7 @@ Environment variable 'DATABASE_URL' set
     `$ xano sandbox env set --name DATABASE_URL --value postgres://localhost:5432/mydb -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     name: Flags.string({
       char: 'n',
       description: 'Environment variable name',

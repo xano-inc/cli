@@ -1,6 +1,6 @@
 import {Args, Flags} from '@oclif/core'
 
-import BaseCommand from '../../../../base-command.js'
+import SandboxCommand from '../../../../sandbox-command.js'
 
 interface RunResult {
   message?: string
@@ -8,7 +8,7 @@ interface RunResult {
   status: string
 }
 
-export default class SandboxUnitTestRun extends BaseCommand {
+export default class SandboxUnitTestRun extends SandboxCommand {
   static override args = {
     unit_test_id: Args.string({
       description: 'ID of the unit test to run',
@@ -24,7 +24,7 @@ Result: PASS
     `$ xano sandbox unit-test run abc-123 -o json`,
   ]
   static override flags = {
-    ...BaseCommand.baseFlags,
+    ...SandboxCommand.baseFlags,
     output: Flags.string({
       char: 'o',
       default: 'summary',
