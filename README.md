@@ -451,8 +451,8 @@ Input flexibility for `function run` (assembled into one JSON `input` object):
 to run against `live`; an unknown label is rejected by the server with
 `Invalid data source.`
 
-`-t/--tenant <name>` runs the function on that tenant
-(`/workspace/{id}/tenant/{name}/function/run`) instead of the workspace.
+`-t/--tenant <name>` runs the function on that tenant instead of the workspace by sending
+the `X-Tenant` header (also used when reading the function's declared inputs).
 
 Merge order is JSON base first, then `--data` overrides. Missing required inputs are
 prompted for on an interactive terminal; in a non-TTY (CI) context the command fails
@@ -896,7 +896,7 @@ xano tenant cluster get <cluster_id>
 
 # Create a cluster
 xano tenant cluster create --name "us-east-1" --credentials_file ./kubeconfig.yaml
-xano tenant cluster create --name "eu-west-1" --type run -d "EU run cluster"
+xano tenant cluster create --name "eu-west-1" -d "EU cluster" --domain "eu-west.xano.io"
 
 # Edit a cluster
 xano tenant cluster edit <cluster_id> --name "us-east-1" -d "Updated" --domain "us-east.xano.io"
