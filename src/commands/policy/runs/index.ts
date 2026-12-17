@@ -211,6 +211,7 @@ export default class PolicyRuns extends PolicyCommand {
       const flag = flags['per-page'] === undefined ? '--limit' : '--per-page'
       this.error(`${flag} lists at most ${RUNS_PER_PAGE_MAX} runs a page; page on with --page.`)
     }
+
     const query = runListQuery(flags, perPage)
     const result = await request('/run', 'GET', undefined, query)
     if (flags.output === 'json') {
