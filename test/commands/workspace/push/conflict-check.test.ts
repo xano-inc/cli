@@ -13,6 +13,8 @@ import {json, policyFixture} from '../../../helpers/policy-fixture.js'
 const fn = (name: string, guid: string, value: string) =>
   `function ${name} {\n  guid = "${guid}"\n  input {\n    text name?\n  }\n\n  stack {\n    var $v1 {\n      value = "${value}"\n    }\n  }\n\n  response = $v1\n}\n`
 const sha = (content: string) => createHash('sha256').update(content).digest('hex')
+/** A warning as one line: oclif wraps it at the terminal width behind a ` › ` gutter. */
+const oneLine = (text: string) => text.replaceAll(/\s*›\s*/g, ' ').replaceAll(/\s+/g, ' ').trim()
 
 describe('workspace push conflict check (DEV-9027)', () => {
   const fixture = policyFixture()
@@ -195,6 +197,41 @@ describe('workspace push conflict check (DEV-9027)', () => {
     const result = await push('--force')
     expect(result.stderr).to.include('not checked for conflicts')
     expect(imports()[0]?.url.searchParams.has('base')).to.equal(false)
+  })
+
+  it('warns that a push from a directory with no record (a git checkout, CI) is not checked for conflicts (DEV-11005)', async () => {
+    fs.rmSync(path.join(dir, '.xano'), {force: true, recursive: true})
+    serve(() => json({operations: [{action: 'update', name: 'fn_b', type: 'function'}], summary: {function: {created: 0, deleted: 0, truncated: 0, unchanged: 1, updated: 1}}}))
+    const result = await push('--dry-run')
+    expect(oneLine(result.stderr)).to.include('not checked for conflicts').and.include('.xano/sync_state.json')
+    const preview = fixture.calls.find((call) => call.url.pathname.endsWith('/multidoc/dry-run'))
+    expect(preview?.url.searchParams.has('base')).to.equal(false)
+  })
+
+  it('warns when the record has no entry for this workspace and branch (DEV-11005)', async () => {
+    const other = record()
+    ;(other.targets[0] as unknown as {branch_created_at: string}).branch_created_at = 'another-branch'
+    fs.writeFileSync(path.join(dir, '.xano', 'sync_state.json'), JSON.stringify(other))
+    serve(() => json({guid_map: []}))
+    const result = await push('--force')
+    expect(oneLine(result.stderr)).to.include('not checked for conflicts')
+    expect(imports()[0]?.url.searchParams.has('base')).to.equal(false)
+  })
+
+  it('warns under --fast too when there is no record: the export comparison sends no base (DEV-11005)', async () => {
+    fs.rmSync(path.join(dir, '.xano'), {force: true, recursive: true})
+    serve((url) => (url.pathname.endsWith('/multidoc') && !url.pathname.includes('dry-run') && url.searchParams.size === 0 ? new Response('', {status: 200}) : json({guid_map: []})))
+    const result = await push('--force', '--fast')
+    expect(oneLine(result.stderr)).to.include('not checked for conflicts')
+    expect(imports().every((call) => !call.url.searchParams.has('base'))).to.equal(true)
+  })
+
+  it('does not warn under --overwrite, which says the push is meant to be unchecked (DEV-11005)', async () => {
+    fs.rmSync(path.join(dir, '.xano'), {force: true, recursive: true})
+    serve(() => json({guid_map: []}))
+    const result = await push('--force', '--overwrite')
+    expect(result.error).to.equal(undefined)
+    expect(oneLine(result.stderr)).to.not.include('not checked for conflicts')
   })
 
   it('a plain pull (no flag) records each file\'s version, read before the export', async () => {

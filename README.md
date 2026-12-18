@@ -272,6 +272,12 @@ but it rewrites every file in the directory, so save (commit) your local edits f
 already matches the server's new version (a teammate's change that reached you through git) is
 refused the same way until you pull.
 
+A push from a directory with no record for that workspace and branch (a git checkout or CI clone:
+the record is git-ignored) has no versions to send, so it is not checked for conflicts and can
+overwrite a newer change made on the server. The CLI warns when that happens. Commit your edits and
+pull into the directory first to have the push checked, or push with `--overwrite` to say you mean to
+(no warning).
+
 `--fast` skips files whose contents still match a local sync
 record at `<push dir>/.xano/sync_state.json`. The file is per-working-copy
 state: it should not be committed. The CLI writes `.xano/.gitignore` (`*`) whenever it saves

@@ -319,7 +319,7 @@ A directory with `.xano/sync_state.json` records each object's server version (`
 - in partial mode sends only the files edited since the last pull or push (the `--fast` candidate set), so a file edited only on the server (a UI user's change) is not pushed back over it;
 - with `--overwrite`, does neither: no base, every changed file, as before.
 
-`base` rides in the query string, capped at `BASE_MAX_CHARS` beside `protect_guids` (about 77 pairs); a push whose moved objects alone do not fit is refused before sending (`-i`, pull first, or `--overwrite`), never sent unchecked. The record directory gets a `.xano/.gitignore` (`*`): a committed record would make other checkouts and CI push against this copy's versions. A record that cannot be matched to the workspace (an unreadable workspace or branch) warns that the push is not checked. Sandbox and ephemeral pushes are not checked (their endpoints have no versions).
+`base` rides in the query string, capped at `BASE_MAX_CHARS` beside `protect_guids` (about 77 pairs); a push whose moved objects alone do not fit is refused before sending (`-i`, pull first, or `--overwrite`), never sent unchecked. The record directory gets a `.xano/.gitignore` (`*`): a committed record would make other checkouts and CI push against this copy's versions. A record that cannot be matched to the workspace (an unreadable workspace or branch) warns that the push is not checked. So does a push with no record for this workspace and branch (a git checkout or CI clone, DEV-11005), unless `--overwrite`. Sandbox and ephemeral pushes are not checked (their endpoints have no versions).
 
 ## Testing
 

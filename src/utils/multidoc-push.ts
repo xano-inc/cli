@@ -1364,7 +1364,8 @@ export async function executePush(
       ? await resolveSyncTarget(ctx, flags)
       : {isLiveBranch: !ctx.branch, liveBranch: ctx.branch, target: null}
   const resolvedTarget = resolved.target
-  if (recordExists && !resolvedTarget && ctx.syncTarget?.kind === 'workspace' && !flags.overwrite && !flags.fast) {
+  const identityUnreadable = recordExists && !resolvedTarget && ctx.syncTarget?.kind === 'workspace' && !flags.overwrite && !flags.fast
+  if (identityUnreadable) {
     command.warn('Could not read this workspace\'s identity for .xano/sync_state.json, so this push is not checked for conflicts and sends every changed file')
   }
 
@@ -1601,6 +1602,16 @@ export async function executePush(
   // that has a recorded version (`selectBase`, against the versions read right before it); a push
   // whose moved objects do not fit one request is refused rather than sent unchecked.
   const checksConflicts = !flags.overwrite && !knowledgeOnly && ctx.syncTarget?.kind === 'workspace' && Boolean(loadedState)
+
+  // DEV-11005: a directory with no record for this workspace and branch (a git checkout or CI clone: the
+  // record is git-ignored) has no base to send, so say the push is unchecked rather than overwrite a
+  // newer server change in silence. --overwrite is the explicit opt-in and stays quiet.
+  if (!checksConflicts && !flags.overwrite && !knowledgeOnly && ctx.syncTarget?.kind === 'workspace' && !identityUnreadable) {
+    command.warn(
+      'This directory has no usable .xano/sync_state.json record for this workspace and branch (a git checkout or CI clone has none), so this push is not checked for conflicts and can overwrite a newer change made on the server. Commit your edits and pull into this directory first to have it checked, or push with --overwrite to say you mean to.',
+    )
+  }
+
   const baseBudget = Math.min(BASE_MAX_CHARS, 7000 - (queryParams.get('protect_guids')?.length ?? 0))
   const baseFor = (entries: Array<{content: string; filePath: string}>): {base: string; checked: number} =>
     checksConflicts
