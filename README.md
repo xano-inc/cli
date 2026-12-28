@@ -1069,12 +1069,6 @@ xano static_host build delete default --build_id 52 --force
 # Deploy a build to an environment
 xano static_host deploy default --build_id 52 --env dev
 xano static_host deploy default --build_id 52 --env prod
-
-# Migrate a host to instance-managed (v2) hosting
-xano static_host migrate newsite                 # one host (both envs)
-xano static_host migrate newsite --env dev        # one env
-xano static_host migrate --all                    # every v1 host in the workspace
-xano static_host migrate --all --dry-run          # preview without changing anything
 ```
 
 ## Global Options
