@@ -327,6 +327,7 @@ A directory with `.xano/sync_state.json` records each object's server version (`
 - **Timeout:** 60 seconds per test
 - **Config:** `.mocharc.json` with ts-node ESM loader
 - **Run:** `npm test` (runs tests then lint)
+- **`workspace git pull` runs `git` and `tar` without a shell** (`execFileSync` + an argv array, DEV-10580); keep it that way, since the repo URL and ref come from pasted links. Its tests run the real `git` and `tar` against local repositories, with `GIT_ALLOW_PROTOCOL=file` so no case reaches the network. Live check: `xano-inc/xanoscript-examples` is public with two `.xs` files under `helloworld/`; a `https://github.com/...` link takes the GitHub tarball path, and the same link on `https://www.github.com/...` takes the `git clone` path.
 - **Command tests run the compiled `dist/`**, not `src/`: `runCommand` loads commands from `package.json`'s `oclif.commands` (`./dist/commands`). Run `npm run build` before `mocha` after editing `src/`, or a command test passes against the old code (found mutation-testing DEV-9027, where every mutation survived until the rebuild). Tests that import `src/utils/*` directly are not affected.
 
 ```typescript
